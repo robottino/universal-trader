@@ -7,6 +7,7 @@ SELL-first / BUY-second execution pipeline across backtest, dry-run, paper, and 
 from __future__ import annotations
 
 import math
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -61,7 +62,7 @@ class AllocationDecision:
 
 
 class _AssetSignalTracker:
-    """Strictly causal EMA trend + macro regime + realized volatility tracker per instrument.
+    """Strictly causal EMA trend + macro regime + Chandelier stop + realized vol & XSMOM tracker.
 
     Maintains bit-for-bit identical output between cold-start single-step evaluation (live/paper)
     and O(1) incremental sequential stepping (long historical backtests).
@@ -79,6 +80,12 @@ class _AssetSignalTracker:
         vol_min_bars: int,
         bars_per_year: float,
         warmup_bars: int,
+        vol_floor: float = 0.10,
+        xsmom_lookback_bars: int | None = None,
+        chandelier_atr_mult: float | None = None,
+        chandelier_overext_pct: float = 0.25,
+        chandelier_window_bars: int = 336,
+        chandelier_tr_bars: int = 24,
     ) -> None:
         self.fast_window = int(fast_window)
         self.slow_window = max(self.fast_window + 1, int(slow_window))
@@ -87,6 +94,16 @@ class _AssetSignalTracker:
         self.macro_hysteresis_pct = float(macro_hysteresis_pct)
         self.vol_lookback_bars = int(vol_lookback_bars)
         self.vol_min_bars = int(vol_min_bars)
+        self.vol_floor = float(vol_floor)
+        self.xsmom_lookback_bars = (
+            int(xsmom_lookback_bars) if xsmom_lookback_bars is not None else self.vol_lookback_bars
+        )
+        self.chandelier_atr_mult = (
+            float(chandelier_atr_mult) if chandelier_atr_mult is not None else None
+        )
+        self.chandelier_overext_pct = float(chandelier_overext_pct)
+        self.chandelier_window_bars = max(24, int(chandelier_window_bars))
+        self.chandelier_tr_bars = max(1, int(chandelier_tr_bars))
         self.annualize_sqrt = math.sqrt(max(1.0, float(bars_per_year)))
         self.warmup_bars = max(self.slow_window, int(warmup_bars))
 
@@ -96,7 +113,9 @@ class _AssetSignalTracker:
             2.0 / (self.macro_ema_window + 1.0) if self.macro_ema_window is not None else 0.0
         )
 
-        # Incremental cache state
+        self._reset_state()
+
+    def _reset_state(self) -> None:
         self._initialized: bool = False
         self._raw_len: int = 0
         self._valid_count: int = 0
@@ -107,7 +126,16 @@ class _AssetSignalTracker:
         self._em: float = 0.0
         self._bull: bool = False
         self._macro_bull: bool = True
+        self._active: bool = False
+        self._latched_stop: bool = False
+        self._peak_since_entry: float = 0.0
         self._lr_buf: np.ndarray = np.empty(0, dtype=np.float64)
+        self._xsmom_c_buf: deque[float] = deque(maxlen=self.xsmom_lookback_bars + 1)
+        self._h_tr_buf: deque[float] = deque(maxlen=self.chandelier_tr_bars)
+        self._l_tr_buf: deque[float] = deque(maxlen=self.chandelier_tr_bars)
+        self._c_tr_buf: deque[float] = deque(maxlen=self.chandelier_tr_bars + 1)
+        self._tr_win_buf: deque[float] = deque(maxlen=self.chandelier_window_bars)
+        self._hh_win_buf: deque[float] = deque(maxlen=self.chandelier_window_bars)
 
     def _compute_vol_from_buf(self) -> float:
         if len(self._lr_buf) < self.vol_min_bars:
@@ -116,24 +144,128 @@ class _AssetSignalTracker:
         rv = std_val * self.annualize_sqrt
         return rv if math.isfinite(rv) else 0.5
 
+    def _compute_xsmom_score(self, rv: float) -> float:
+        if len(self._xsmom_c_buf) == self.xsmom_lookback_bars + 1 and self._xsmom_c_buf[0] > 0.0:
+            ret_x = math.log(self._xsmom_c_buf[-1] / self._xsmom_c_buf[0])
+        else:
+            ret_x = 0.0
+        return max(0.05, ret_x / max(rv, self.vol_floor)) if ret_x > 0.0 else 0.05
+
     def _format_reason(self, active: bool, rv: float) -> str:
         macro_txt = ""
         if self.macro_ema_window is not None:
             macro_txt = f" | macroEMA({self.macro_ema_window})={'BULL' if self._macro_bull else 'BEAR'}"
+        stop_txt = " | CHANDELIER_STOP" if self._latched_stop else ""
         state_txt = "ACTIVE" if active else "FLAT"
         return (
             f"{state_txt} | EMA({self.fast_window}/{self.slow_window})="
-            f"{self._ef:.2f}/{self._es:.2f}{macro_txt} | vol={rv:.1%}"
+            f"{self._ef:.2f}/{self._es:.2f}{macro_txt}{stop_txt} | vol={rv:.1%}"
         )
+
+    def _advance_valid_bar(self, p: float, o_v: float, h_v: float, l_v: float, *, update_lr_buf: bool) -> None:
+        j = self._valid_count
+        has_macro = self.macro_ema_window is not None
+
+        if j == 0:
+            self._ef = p
+            self._es = p
+            self._em = p
+            new_lr = 0.0
+        else:
+            self._ef = self._alpha_fast * p + (1.0 - self._alpha_fast) * self._ef
+            self._es = self._alpha_slow * p + (1.0 - self._alpha_slow) * self._es
+            if has_macro:
+                self._em = self._alpha_macro * p + (1.0 - self._alpha_macro) * self._em
+            if j >= self.slow_window:
+                if has_macro:
+                    if not self._macro_bull:
+                        if p > self._em * (1.0 + self.macro_hysteresis_pct):
+                            self._macro_bull = True
+                    elif p < self._em * (1.0 - self.macro_hysteresis_pct):
+                        self._macro_bull = False
+                if not self._bull:
+                    if p0_gt := (p > self._es * (1.0 + self.trend_hysteresis_pct) and self._ef > self._es):
+                        self._bull = bool(p0_gt)
+                elif p < self._es * (1.0 - self.trend_hysteresis_pct) and self._ef < self._es:
+                    self._bull = False
+            new_lr = math.log(p / self._last_price) if self._last_price > 0.0 else 0.0
+
+        if update_lr_buf:
+            if len(self._lr_buf) < self.vol_lookback_bars:
+                self._lr_buf = np.append(self._lr_buf, new_lr)
+            else:
+                self._lr_buf[:-1] = self._lr_buf[1:]
+                self._lr_buf[-1] = new_lr
+
+        self._xsmom_c_buf.append(p)
+
+        base_act = (
+            (j >= self.warmup_bars)
+            and self._bull
+            and (self._macro_bull if has_macro else True)
+        )
+
+        if self.chandelier_atr_mult is not None:
+            self._h_tr_buf.append(h_v)
+            self._l_tr_buf.append(l_v)
+            self._c_tr_buf.append(p)
+            h24 = max(self._h_tr_buf)
+            l24 = min(self._l_tr_buf)
+            if j < self.chandelier_tr_bars:
+                tr24 = h24 - l24
+            else:
+                pc24 = self._c_tr_buf[0]
+                tr24 = max(h24 - l24, abs(h24 - pc24), abs(l24 - pc24))
+            self._tr_win_buf.append(tr24)
+            atr_cur = (sum(self._tr_win_buf) / len(self._tr_win_buf)) if len(self._tr_win_buf) >= 24 else 0.0
+
+            hh_prev = max(self._hh_win_buf) if len(self._hh_win_buf) >= 24 else math.nan
+            self._hh_win_buf.append(h_v)
+            hh_cur = max(self._hh_win_buf) if len(self._hh_win_buf) >= 24 else h_v
+
+            if not base_act:
+                self._latched_stop = False
+                self._peak_since_entry = 0.0
+                self._active = False
+            elif self._latched_stop:
+                if math.isfinite(hh_prev) and p > hh_prev:
+                    self._latched_stop = False
+                    self._peak_since_entry = h_v
+                    self._active = True
+                else:
+                    self._active = False
+            else:
+                self._peak_since_entry = max(self._peak_since_entry, h_v)
+                ref_high = max(self._peak_since_entry, hh_cur)
+                was_parabolic = (
+                    (ref_high >= self._es * (1.0 + self.chandelier_overext_pct))
+                    if self.chandelier_overext_pct > 0.0
+                    else True
+                )
+                if atr_cur > 0.0 and was_parabolic and p < (ref_high - self.chandelier_atr_mult * atr_cur):
+                    self._latched_stop = True
+                    self._active = False
+                else:
+                    self._active = True
+        else:
+            self._latched_stop = False
+            self._peak_since_entry = 0.0
+            self._active = base_act
+
+        self._valid_count = j + 1
+        self._last_price = p
 
     def evaluate(
         self,
         prices: np.ndarray,
         last_ts: object,
         raw_len: int,
-    ) -> tuple[bool, float, str]:
-        """Return (is_active_bull, annualized_realized_vol, diagnostic_reason)."""
-        # Fast O(1) incremental path when advancing exactly 1 new valid bar sequentially
+        *,
+        opens: np.ndarray | None = None,
+        highs: np.ndarray | None = None,
+        lows: np.ndarray | None = None,
+    ) -> tuple[bool, float, float, str]:
+        """Return (is_active_bull, annualized_realized_vol, xsmom_score, diagnostic_reason)."""
         if (
             self._initialized
             and raw_len == self._raw_len + 1
@@ -141,111 +273,70 @@ class _AssetSignalTracker:
             and len(prices) > 0
         ):
             p0 = float(prices[-1])
-            if math.isfinite(p0) and p0 > 0:
-                return self._step_one(p0, last_ts=last_ts, raw_len=raw_len)
+            if math.isfinite(p0) and p0 > 0.0:
+                o0 = float(opens[-1]) if (opens is not None and math.isfinite(opens[-1]) and opens[-1] > 0.0) else p0
+                h0 = float(highs[-1]) if (highs is not None and math.isfinite(highs[-1]) and highs[-1] > 0.0) else max(o0, p0)
+                l0 = float(lows[-1]) if (lows is not None and math.isfinite(lows[-1]) and lows[-1] > 0.0) else min(o0, p0)
+                h0 = max(h0, o0, p0)
+                l0 = min(l0, o0, p0)
+                return self._step_one(p0, o0, h0, l0, last_ts=last_ts, raw_len=raw_len)
+            if self._valid_count > 0:
+                self._raw_len = raw_len
+                self._last_ts = last_ts
+                rv_cur = self._compute_vol_from_buf()
+                return self._active, rv_cur, self._compute_xsmom_score(rv_cur), self._format_reason(self._active, rv_cur)
 
         # Cold-start full strictly-causal pass over all finite positive bars in history
+        self._reset_state()
         finite_mask = np.isfinite(prices) & (prices > 0.0)
-        valid = prices[finite_mask]
-        n = len(valid)
+        valid_c = prices[finite_mask]
+        n = len(valid_c)
         if n == 0:
-            self._initialized = False
-            return False, 0.5, "No valid price bars"
+            return False, 0.5, 0.05, "No valid price bars"
 
-        ef = float(valid[0])
-        es = float(valid[0])
-        em = float(valid[0])
-        bull = False
-        macro_bull = True
-        hyst = self.trend_hysteresis_pct
-        m_hyst = self.macro_hysteresis_pct
-        af, as_, am = self._alpha_fast, self._alpha_slow, self._alpha_macro
-        has_macro = self.macro_ema_window is not None
-        slow_w = self.slow_window
+        valid_o = opens[finite_mask] if opens is not None and len(opens) == len(prices) else None
+        valid_h = highs[finite_mask] if highs is not None and len(highs) == len(prices) else None
+        valid_l = lows[finite_mask] if lows is not None and len(lows) == len(prices) else None
 
-        for j in range(1, n):
-            pj = float(valid[j])
-            ef = af * pj + (1.0 - af) * ef
-            es = as_ * pj + (1.0 - as_) * es
-            if has_macro:
-                em = am * pj + (1.0 - am) * em
-            if j < slow_w:
-                continue
-            if has_macro:
-                if not macro_bull:
-                    if pj > em * (1.0 + m_hyst):
-                        macro_bull = True
-                elif pj < em * (1.0 - m_hyst):
-                    macro_bull = False
-            if not bull:
-                if pj > es * (1.0 + hyst) and ef > es:
-                    bull = True
-            elif pj < es * (1.0 - hyst) and ef < es:
-                bull = False
+        for k in range(n):
+            p = float(valid_c[k])
+            o_v = float(valid_o[k]) if (valid_o is not None and math.isfinite(valid_o[k]) and valid_o[k] > 0.0) else p
+            h_v = float(valid_h[k]) if (valid_h is not None and math.isfinite(valid_h[k]) and valid_h[k] > 0.0) else max(o_v, p)
+            l_v = float(valid_l[k]) if (valid_l is not None and math.isfinite(valid_l[k]) and valid_l[k] > 0.0) else min(o_v, p)
+            h_v = max(h_v, o_v, p)
+            l_v = min(l_v, o_v, p)
+            self._advance_valid_bar(p, o_v, h_v, l_v, update_lr_buf=False)
 
-        # Strictly causal log returns matching pd.Series(valid).pct/log with lr[0]=0.0
         lr = np.zeros(n, dtype=np.float64)
         if n > 1:
-            lr[1:] = np.log(valid[1:] / valid[:-1])
+            lr[1:] = np.log(valid_c[1:] / valid_c[:-1])
         tail_lr = lr[-self.vol_lookback_bars :] if n > self.vol_lookback_bars else lr
+        self._lr_buf = tail_lr.copy()
 
         self._initialized = True
         self._raw_len = raw_len
-        self._valid_count = n
         self._last_ts = last_ts
-        self._last_price = float(valid[-1])
-        self._ef = ef
-        self._es = es
-        self._em = em
-        self._bull = bull
-        self._macro_bull = macro_bull
-        self._lr_buf = tail_lr.copy()
 
         rv = self._compute_vol_from_buf()
-        active = (n - 1 >= self.warmup_bars) and bull and (macro_bull if has_macro else True)
-        return active, rv, self._format_reason(active, rv)
+        xs = self._compute_xsmom_score(rv)
+        return self._active, rv, xs, self._format_reason(self._active, rv)
 
-    def _step_one(self, p0: float, *, last_ts: object, raw_len: int) -> tuple[bool, float, str]:
-        j = self._valid_count  # 0-based index of this new valid bar
-        self._ef = self._alpha_fast * p0 + (1.0 - self._alpha_fast) * self._ef
-        self._es = self._alpha_slow * p0 + (1.0 - self._alpha_slow) * self._es
-        has_macro = self.macro_ema_window is not None
-        if has_macro:
-            self._em = self._alpha_macro * p0 + (1.0 - self._alpha_macro) * self._em
-
-        if j >= self.slow_window:
-            if has_macro:
-                if not self._macro_bull:
-                    if p0 > self._em * (1.0 + self.macro_hysteresis_pct):
-                        self._macro_bull = True
-                elif p0 < self._em * (1.0 - self.macro_hysteresis_pct):
-                    self._macro_bull = False
-            if not self._bull:
-                if p0 > self._es * (1.0 + self.trend_hysteresis_pct) and self._ef > self._es:
-                    self._bull = True
-            elif p0 < self._es * (1.0 - self.trend_hysteresis_pct) and self._ef < self._es:
-                self._bull = False
-
-        new_lr = math.log(p0 / self._last_price) if self._last_price > 0 else 0.0
-        if len(self._lr_buf) < self.vol_lookback_bars:
-            self._lr_buf = np.append(self._lr_buf, new_lr)
-        else:
-            # Shift window left by 1 (720 floats -> ~1 microsecond, zero drift vs cold-start)
-            self._lr_buf[:-1] = self._lr_buf[1:]
-            self._lr_buf[-1] = new_lr
-
-        self._valid_count += 1
+    def _step_one(
+        self,
+        p0: float,
+        o0: float,
+        h0: float,
+        l0: float,
+        *,
+        last_ts: object,
+        raw_len: int,
+    ) -> tuple[bool, float, float, str]:
+        self._advance_valid_bar(p0, o0, h0, l0, update_lr_buf=True)
         self._raw_len = raw_len
         self._last_ts = last_ts
-        self._last_price = p0
-
         rv = self._compute_vol_from_buf()
-        active = (
-            (j >= self.warmup_bars)
-            and self._bull
-            and (self._macro_bull if has_macro else True)
-        )
-        return active, rv, self._format_reason(active, rv)
+        xs = self._compute_xsmom_score(rv)
+        return self._active, rv, xs, self._format_reason(self._active, rv)
 
 
 class PortfolioAllocator:
@@ -271,6 +362,12 @@ class PortfolioAllocator:
                 vol_min_bars=config.portfolio.vol_min_bars,
                 bars_per_year=bars_per_year,
                 warmup_bars=warmup,
+                vol_floor=config.portfolio.vol_floor,
+                xsmom_lookback_bars=config.portfolio.xsmom_lookback_bars,
+                chandelier_atr_mult=config.strategy.chandelier_atr_mult,
+                chandelier_overext_pct=config.strategy.chandelier_overext_pct,
+                chandelier_window_bars=config.strategy.chandelier_window_bars,
+                chandelier_tr_bars=config.strategy.chandelier_tr_bars,
             )
             for inst in config.instruments
         }
@@ -286,6 +383,12 @@ class PortfolioAllocator:
         )
         return np.asarray(candles[col].to_numpy(dtype=np.float64), dtype=np.float64)
 
+    @staticmethod
+    def _opt_col_array(candles: pd.DataFrame, col: str) -> np.ndarray | None:
+        if col not in candles.columns:
+            return None
+        return np.asarray(candles[col].to_numpy(dtype=np.float64), dtype=np.float64)
+
     def evaluate(
         self,
         candles_by_id: dict[str, pd.DataFrame],
@@ -296,9 +399,11 @@ class PortfolioAllocator:
         pf_cfg = self.config.portfolio
         max_cap = min(pf_cfg.max_weight_per_asset, self.config.risk.max_exposure_pct)
         max_total = min(pf_cfg.max_total_exposure, self.config.risk.max_exposure_pct)
+        use_ohl = self.config.strategy.chandelier_atr_mult is not None
 
         active_signals: dict[str, bool] = {}
         realized_vols: dict[str, float] = {}
+        xsmom_scores: dict[str, float] = {}
         reasons: dict[str, str] = {}
         current_weights: dict[str, float] = {}
 
@@ -306,15 +411,24 @@ class PortfolioAllocator:
         for inst in self.config.instruments:
             df = candles_by_id[inst.id]
             prices = self._price_series_array(inst, df)
+            opens = self._opt_col_array(df, "open") if use_ohl else None
+            highs = self._opt_col_array(df, "high") if use_ohl else None
+            lows = self._opt_col_array(df, "low") if use_ohl else None
             last_ts = df.index[-1] if len(df) > 0 else None
-            is_active, rv, reason = self._trackers[inst.id].evaluate(
+            is_active, rv, xs, reason = self._trackers[inst.id].evaluate(
                 prices=prices,
                 last_ts=last_ts,
                 raw_len=len(df),
+                opens=opens,
+                highs=highs,
+                lows=lows,
             )
             active_signals[inst.id] = is_active
             realized_vols[inst.id] = rv
-            reasons[inst.id] = reason
+            xsmom_scores[inst.id] = xs
+            reasons[inst.id] = (
+                f"{reason} | xsmom={xs:.2f}" if pf_cfg.xsmom_power > 0.0 else reason
+            )
 
             qty = portfolio.position_qty(inst.id)
             px = quotes[inst.id].last if inst.id in quotes else 0.0
@@ -331,11 +445,14 @@ class PortfolioAllocator:
                 for inst_id in active_ids:
                     target_weights[inst_id] = w_eq
             else:
-                inv = {
-                    inst_id: 1.0 / max(realized_vols[inst_id], pf_cfg.vol_floor)
-                    for inst_id in active_ids
-                    if math.isfinite(realized_vols[inst_id])
-                }
+                inv: dict[str, float] = {}
+                for inst_id in active_ids:
+                    rv = realized_vols[inst_id]
+                    if math.isfinite(rv):
+                        w_raw = 1.0 / max(rv, pf_cfg.vol_floor)
+                        if pf_cfg.xsmom_power > 0.0:
+                            w_raw *= xsmom_scores[inst_id] ** pf_cfg.xsmom_power
+                        inv[inst_id] = w_raw
                 inv_sum = sum(inv.values())
                 if inv_sum > 0:
                     for inst_id, inv_v in inv.items():

@@ -19,9 +19,8 @@ Examples:
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-import sys
 
 import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
@@ -29,14 +28,12 @@ import matplotlib.ticker as mticker
 import numpy as np
 import pandas as pd
 
-ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT / "src") not in sys.path:
-    sys.path.insert(0, str(ROOT / "src"))
-
-from universal_trader.core.config import AppConfig, load_config
 from universal_trader.core.calendar import MarketCalendar
+from universal_trader.core.config import AppConfig, load_config
 from universal_trader.data.bitfinex import BitfinexDataProvider
 from universal_trader.engine.portfolio import PortfolioBacktestResult, PortfolioBacktestRunner
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def _load_candles(cfg: AppConfig, start: datetime, end: datetime) -> dict[str, pd.DataFrame]:
@@ -269,6 +266,8 @@ def main() -> None:
     parser.add_argument("--baseline-macro-hyst", type=float, default=0.030)
     parser.add_argument("--baseline-max-weight", type=float, default=None)
     parser.add_argument("--baseline-vol-lookback", type=int, default=None)
+    parser.add_argument("--baseline-xsmom-power", type=float, default=None)
+    parser.add_argument("--baseline-disable-chandelier", action="store_true")
     parser.add_argument("--label-new", type=str, default=None)
     parser.add_argument("--label-base", type=str, default=None)
     parser.add_argument("--title", type=str, default=None)
@@ -282,8 +281,8 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    start_dt = datetime.fromisoformat(args.start).replace(tzinfo=timezone.utc)
-    end_dt = datetime.fromisoformat(args.end).replace(tzinfo=timezone.utc)
+    start_dt = datetime.fromisoformat(args.start).replace(tzinfo=UTC)
+    end_dt = datetime.fromisoformat(args.end).replace(tzinfo=UTC)
 
     cfg_new = load_config(args.config)
     if args.baseline_config is not None:
@@ -294,15 +293,18 @@ def main() -> None:
             pf_updates["max_weight_per_asset"] = args.baseline_max_weight
         if args.baseline_vol_lookback is not None:
             pf_updates["vol_lookback_bars"] = args.baseline_vol_lookback
+        if args.baseline_xsmom_power is not None:
+            pf_updates["xsmom_power"] = args.baseline_xsmom_power
+        strat_updates: dict = {
+            "trend_hysteresis_pct": args.baseline_trend_hyst,
+            "macro_hysteresis_pct": args.baseline_macro_hyst,
+        }
+        if args.baseline_disable_chandelier:
+            strat_updates["chandelier_atr_mult"] = None
         cfg_base = cfg_new.model_copy(
             update={
                 "portfolio": cfg_new.portfolio.model_copy(update=pf_updates) if pf_updates else cfg_new.portfolio,
-                "strategy": cfg_new.strategy.model_copy(
-                    update={
-                        "trend_hysteresis_pct": args.baseline_trend_hyst,
-                        "macro_hysteresis_pct": args.baseline_macro_hyst,
-                    }
-                ),
+                "strategy": cfg_new.strategy.model_copy(update=strat_updates),
             }
         )
 

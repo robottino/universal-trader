@@ -101,12 +101,16 @@ def test_portfolio_config_validation_and_production_yaml() -> None:
         "SOL/USD",
     ]
     assert cfg_5.portfolio.max_weight_per_asset == pytest.approx(0.50)
+    assert cfg_5.portfolio.vol_lookback_bars == 336
+    assert cfg_5.portfolio.xsmom_power == pytest.approx(0.25)
     assert cfg_5.portfolio.rebalance_band == pytest.approx(0.15)
     assert cfg_5.strategy.trend_fast_window == 288
     assert cfg_5.strategy.trend_slow_window == 864
     assert cfg_5.strategy.trend_hysteresis_pct == pytest.approx(0.017)
     assert cfg_5.strategy.macro_ema_window == 4320
     assert cfg_5.strategy.macro_hysteresis_pct == pytest.approx(0.035)
+    assert cfg_5.strategy.chandelier_atr_mult == pytest.approx(6.0)
+    assert cfg_5.strategy.chandelier_overext_pct == pytest.approx(0.25)
     assert cfg_5.data.provider == "bitfinex"
     prov = BitfinexDataProvider()
     assert [prov._public_symbol(i) for i in cfg_5.instruments] == [
@@ -525,3 +529,112 @@ def test_bitfinex_paper_fallback_for_unsupported_sandbox_symbol(
     fill = broker.submit_order(order, xmr)
     assert fill.status == OrderStatus.REJECTED
     assert fill.quantity == pytest.approx(0.0)
+
+
+def test_xsmom_and_chandelier_cold_start_vs_incremental_and_behavior() -> None:
+    load_builtin_plugins()
+    insts = _make_instruments()[:2]  # BTC/USD, ETH/USD
+    cfg = AppConfig(
+        name="test_xsmom_chandelier",
+        instrument=insts[0],
+        instruments=insts,
+        portfolio=PortfolioConfig(
+            allocation_method="inverse_volatility",
+            max_weight_per_asset=0.70,
+            max_total_exposure=0.98,
+            vol_lookback_bars=48,
+            vol_min_bars=12,
+            vol_floor=0.10,
+            xsmom_power=0.25,
+            warmup_bars=40,
+        ),
+        data=DataConfig(provider="bitfinex", timeframe="1h"),
+        strategy=StrategyConfig(
+            type="ema_trend",
+            trend_fast_window=12,
+            trend_slow_window=36,
+            trend_hysteresis_pct=0.01,
+            chandelier_atr_mult=2.0,
+            chandelier_overext_pct=0.20,
+            chandelier_window_bars=48,
+            chandelier_tr_bars=6,
+        ),
+        risk=RiskConfig(max_exposure_pct=0.98),
+    )
+    cal = MarketCalendar("24/7")
+    idx = pd.date_range("2026-01-01", periods=140, freq="1h", tz="UTC")
+
+    # BTC: parabolic surge (+80%) followed by sharp 3-bar vertical drop (staying above EMA_slow), then new high breakout
+    btc_c = np.concatenate(
+        [
+            np.linspace(100.0, 115.0, 70),
+            np.linspace(116.0, 185.0, 30),  # parabolic extension > +20% above slow EMA (~142)
+            np.array([175.0, 162.0, 158.0, 158.0, 159.0, 160.0, 161.0, 162.0, 163.0, 164.0]),  # vertical drop while still > EMA_slow
+            np.linspace(166.0, 200.0, 30),  # fresh high breakout (>186.1) clears latch
+        ]
+    )
+    # ETH: steady gentler uptrend with similar percentage volatility
+    eth_c = np.linspace(100.0, 135.0, 140) * (1.0 + 0.004 * np.sin(np.arange(140)))
+
+    def _df(c: np.ndarray) -> pd.DataFrame:
+        return pd.DataFrame(
+            {
+                "open": c * 0.998,
+                "high": c * 1.006,
+                "low": c * 0.994,
+                "close": c,
+                "volume": np.full_like(c, 100.0),
+            },
+            index=idx,
+        )
+
+    full_candles = {"BTC/USD": _df(btc_c), "ETH/USD": _df(eth_c)}
+    pf = PortfolioState(
+        timestamp=idx[0].to_pydatetime(),
+        cash=10000.0,
+        equity=10000.0,
+        quote_currency="USD",
+        high_water_mark=10000.0,
+    )
+
+    alloc_inc = PortfolioAllocator(cfg, cal)
+    saw_parabolic_boost = False
+    saw_chandelier_stop = False
+    saw_reentry = False
+
+    for k in range(45, len(idx)):
+        ts = idx[k].to_pydatetime()
+        slices = {s: df.iloc[: k + 1] for s, df in full_candles.items()}
+        quotes = {
+            s: Quote(
+                instrument_id=s,
+                timestamp=ts,
+                bid=float(slices[s]["close"].iloc[-1]),
+                ask=float(slices[s]["close"].iloc[-1]),
+                last=float(slices[s]["close"].iloc[-1]),
+            )
+            for s in slices
+        }
+        dec_inc = alloc_inc.evaluate(slices, pf, quotes)
+
+        # Verify bit-for-bit cold-start equivalence on sample steps
+        if k in (60, 99, 112, 139):
+            alloc_cold = PortfolioAllocator(cfg, cal)
+            dec_cold = alloc_cold.evaluate(slices, pf, quotes)
+            assert dec_inc.active_signals == dec_cold.active_signals
+            for s in insts:
+                assert dec_inc.realized_vols[s.id] == pytest.approx(dec_cold.realized_vols[s.id])
+                assert dec_inc.target_weights[s.id] == pytest.approx(dec_cold.target_weights[s.id])
+
+        if k == 99 and dec_inc.active_signals["BTC/USD"] and dec_inc.active_signals["ETH/USD"]:
+            saw_parabolic_boost = True
+        if "CHANDELIER_STOP" in dec_inc.reasons["BTC/USD"]:
+            assert dec_inc.active_signals["BTC/USD"] is False
+            saw_chandelier_stop = True
+        if saw_chandelier_stop and k > 115 and dec_inc.active_signals["BTC/USD"]:
+            saw_reentry = True
+
+    assert saw_parabolic_boost is True
+    assert saw_chandelier_stop is True
+    assert saw_reentry is True
+

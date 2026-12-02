@@ -1,10 +1,11 @@
 # Portafoglio Multi-Asset a 5 Strumenti su Bitfinex: BTC + ETH + Oro (XAUT) + Monero (XMR) + Solana (SOL)
 #
-# Validazione Walk-Forward 2021–2026 ($25.000 iniziali, 0% fee spot Bitfinex + 2bps spread + 5bps slippage):
-#   ROI Totale: +1.832,5% | CAGR: +65,3% | Sharpe: 1,51 | Calmar: 2,17 | MaxDD: 30,1% | ~9,8 trade/mese
+# Validazione 2021–2026 ($25.000 iniziali, 0% fee spot Bitfinex + 2bps spread + 5bps slippage):
+#   ROI Totale: +2.514,9% ($653.718) | Sharpe: 1,61 | MaxDD: 34,1% | 666 eseguiti (~9,4/mese)
 #
 # Strategia: EMA Trend 12d/36d (288h/864h, isteresi 1.7%) + Filtro Macro EMA 180d (4320h, isteresi 3.5%)
-# Allocazione: Active Inverse-Volatility Risk Parity (cap 50% per singolo asset su 5 strumenti, max 98% investito)
+#            + Chandelier Parabolic Stop (6x ATR_24h oltre +25% sopra EMA_slow)
+# Allocazione: Inverse-Volatility 14d + XSMOM Relative Strength (gamma=0.25, cap 50%, max 98% investito)
 # Dati: Candele 1h dirette da Bitfinex v2 API (nessuna API key richiesta per i dati storici/live)
 #
 # Utilizzo:
@@ -107,6 +108,7 @@ portfolio:
   vol_lookback_bars: 336           # volatilita' realizzata 14 giorni (14 * 24h)
   vol_min_bars: 24
   vol_floor: 0.10                  # pavimento volatilita' annualizzata 10%
+  xsmom_power: 0.25                # tilt Forza Relativa XSMOM (Ret_14g / Vol)^0.25
   rebalance_band: 0.15             # ribilancia solo se scostamento >= 15% (riduce turnover inutile tra 5 asset)
   entry_min_weight: 0.05
   exit_weight_threshold: 0.01
@@ -140,6 +142,10 @@ strategy:
   macro_ema_window: 4320           # Filtro macro EMA 180 giorni (4320h)
   macro_hysteresis_pct: 0.035      # isteresi macro +/- 3.5%
   macro_bear_weight: 0.0
+  chandelier_atr_mult: 6.0         # Chandelier trailing stop (6x ATR_24h) sui crolli post-parabolici
+  chandelier_overext_pct: 0.25     # attiva Chandelier solo se il massimo supera EMA_slow di +25%
+  chandelier_window_bars: 336      # finestra 14g (336h) per Highest-High e media ATR_24h
+  chandelier_tr_bars: 24           # True Range calcolato su finestra giornaliera sintetica (24h)
   target_weight_bull: 0.98
   rebalance_band: 0.15
 
