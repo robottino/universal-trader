@@ -4,7 +4,7 @@
 #   ROI Totale: +1.832,5% | CAGR: +65,3% | Sharpe: 1,51 | Calmar: 2,17 | MaxDD: 30,1% | ~9,8 trade/mese
 #
 # Strategia: EMA Trend 12d/36d (288h/864h, isteresi 1.7%) + Filtro Macro EMA 180d (4320h, isteresi 3.5%)
-# Allocazione: Active Inverse-Volatility Risk Parity (cap 40% per singolo asset su 5 strumenti, max 98% investito)
+# Allocazione: Active Inverse-Volatility Risk Parity (cap 50% per singolo asset su 5 strumenti, max 98% investito)
 # Dati: Candele 1h dirette da Bitfinex v2 API (nessuna API key richiesta per i dati storici/live)
 #
 # Utilizzo:
@@ -102,9 +102,9 @@ instruments:
 
 portfolio:
   allocation_method: inverse_volatility
-  max_weight_per_asset: 0.40       # Cap riproporzionato per paniere a 5 asset (evita sovra-concentrazione alt)
+  max_weight_per_asset: 0.50       # Cap per singolo asset su paniere a 5 strumenti (evita sovra-concentrazione)
   max_total_exposure: 0.98         # 2% cuscinetto cash USD
-  vol_lookback_bars: 720           # volatilita' realizzata 30 giorni (30 * 24h)
+  vol_lookback_bars: 336           # volatilita' realizzata 14 giorni (14 * 24h)
   vol_min_bars: 24
   vol_floor: 0.10                  # pavimento volatilita' annualizzata 10%
   rebalance_band: 0.15             # ribilancia solo se scostamento >= 15% (riduce turnover inutile tra 5 asset)

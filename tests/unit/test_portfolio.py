@@ -100,7 +100,7 @@ def test_portfolio_config_validation_and_production_yaml() -> None:
         "XMR/USD",
         "SOL/USD",
     ]
-    assert cfg_5.portfolio.max_weight_per_asset == pytest.approx(0.40)
+    assert cfg_5.portfolio.max_weight_per_asset == pytest.approx(0.50)
     assert cfg_5.portfolio.rebalance_band == pytest.approx(0.15)
     assert cfg_5.strategy.trend_fast_window == 288
     assert cfg_5.strategy.trend_slow_window == 864
