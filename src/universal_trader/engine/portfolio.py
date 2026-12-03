@@ -40,6 +40,7 @@ from universal_trader.core.models import (
     ensure_utc,
 )
 from universal_trader.core.protocols import Broker, Notifier
+from universal_trader.data.derivatives import DerivativesSignalProvider
 from universal_trader.engine.metrics import compute_performance_metrics
 from universal_trader.risk.manager import RiskManager
 from universal_trader.storage.sqlite_store import SQLiteStateStore
@@ -86,6 +87,8 @@ class _AssetSignalTracker:
         chandelier_overext_pct: float = 0.25,
         chandelier_window_bars: int = 336,
         chandelier_tr_bars: int = 24,
+        overheat_chandelier_mult: float | None = None,
+        overheat_chandelier_overext_pct: float = 0.10,
     ) -> None:
         self.fast_window = int(fast_window)
         self.slow_window = max(self.fast_window + 1, int(slow_window))
@@ -104,6 +107,10 @@ class _AssetSignalTracker:
         self.chandelier_overext_pct = float(chandelier_overext_pct)
         self.chandelier_window_bars = max(24, int(chandelier_window_bars))
         self.chandelier_tr_bars = max(1, int(chandelier_tr_bars))
+        self.overheat_chandelier_mult = (
+            float(overheat_chandelier_mult) if overheat_chandelier_mult is not None else None
+        )
+        self.overheat_chandelier_overext_pct = float(overheat_chandelier_overext_pct)
         self.annualize_sqrt = math.sqrt(max(1.0, float(bars_per_year)))
         self.warmup_bars = max(self.slow_window, int(warmup_bars))
 
@@ -162,7 +169,16 @@ class _AssetSignalTracker:
             f"{self._ef:.2f}/{self._es:.2f}{macro_txt}{stop_txt} | vol={rv:.1%}"
         )
 
-    def _advance_valid_bar(self, p: float, o_v: float, h_v: float, l_v: float, *, update_lr_buf: bool) -> None:
+    def _advance_valid_bar(
+        self,
+        p: float,
+        o_v: float,
+        h_v: float,
+        l_v: float,
+        *,
+        update_lr_buf: bool,
+        overheated: bool = False,
+    ) -> None:
         j = self._valid_count
         has_macro = self.macro_ema_window is not None
 
@@ -237,12 +253,14 @@ class _AssetSignalTracker:
             else:
                 self._peak_since_entry = max(self._peak_since_entry, h_v)
                 ref_high = max(self._peak_since_entry, hh_cur)
-                was_parabolic = (
-                    (ref_high >= self._es * (1.0 + self.chandelier_overext_pct))
-                    if self.chandelier_overext_pct > 0.0
-                    else True
-                )
-                if atr_cur > 0.0 and was_parabolic and p < (ref_high - self.chandelier_atr_mult * atr_cur):
+                if overheated and self.overheat_chandelier_mult is not None:
+                    k_use = self.overheat_chandelier_mult
+                    ov_use = self.overheat_chandelier_overext_pct
+                else:
+                    k_use = self.chandelier_atr_mult
+                    ov_use = self.chandelier_overext_pct
+                was_parabolic = (ref_high >= self._es * (1.0 + ov_use)) if ov_use > 0.0 else True
+                if atr_cur > 0.0 and was_parabolic and p < (ref_high - k_use * atr_cur):
                     self._latched_stop = True
                     self._active = False
                 else:
@@ -264,6 +282,8 @@ class _AssetSignalTracker:
         opens: np.ndarray | None = None,
         highs: np.ndarray | None = None,
         lows: np.ndarray | None = None,
+        overheat_flags: np.ndarray | None = None,
+        overheat_last: bool = False,
     ) -> tuple[bool, float, float, str]:
         """Return (is_active_bull, annualized_realized_vol, xsmom_score, diagnostic_reason)."""
         if (
@@ -273,13 +293,20 @@ class _AssetSignalTracker:
             and len(prices) > 0
         ):
             p0 = float(prices[-1])
+            ov_last = (
+                bool(overheat_flags[-1])
+                if (overheat_flags is not None and len(overheat_flags) > 0)
+                else overheat_last
+            )
             if math.isfinite(p0) and p0 > 0.0:
                 o0 = float(opens[-1]) if (opens is not None and math.isfinite(opens[-1]) and opens[-1] > 0.0) else p0
                 h0 = float(highs[-1]) if (highs is not None and math.isfinite(highs[-1]) and highs[-1] > 0.0) else max(o0, p0)
                 l0 = float(lows[-1]) if (lows is not None and math.isfinite(lows[-1]) and lows[-1] > 0.0) else min(o0, p0)
                 h0 = max(h0, o0, p0)
                 l0 = min(l0, o0, p0)
-                return self._step_one(p0, o0, h0, l0, last_ts=last_ts, raw_len=raw_len)
+                return self._step_one(
+                    p0, o0, h0, l0, last_ts=last_ts, raw_len=raw_len, overheated=ov_last
+                )
             if self._valid_count > 0:
                 self._raw_len = raw_len
                 self._last_ts = last_ts
@@ -297,6 +324,11 @@ class _AssetSignalTracker:
         valid_o = opens[finite_mask] if opens is not None and len(opens) == len(prices) else None
         valid_h = highs[finite_mask] if highs is not None and len(highs) == len(prices) else None
         valid_l = lows[finite_mask] if lows is not None and len(lows) == len(prices) else None
+        valid_ov = (
+            overheat_flags[finite_mask]
+            if overheat_flags is not None and len(overheat_flags) == len(prices)
+            else None
+        )
 
         for k in range(n):
             p = float(valid_c[k])
@@ -305,7 +337,8 @@ class _AssetSignalTracker:
             l_v = float(valid_l[k]) if (valid_l is not None and math.isfinite(valid_l[k]) and valid_l[k] > 0.0) else min(o_v, p)
             h_v = max(h_v, o_v, p)
             l_v = min(l_v, o_v, p)
-            self._advance_valid_bar(p, o_v, h_v, l_v, update_lr_buf=False)
+            ov_k = bool(valid_ov[k]) if valid_ov is not None else False
+            self._advance_valid_bar(p, o_v, h_v, l_v, update_lr_buf=False, overheated=ov_k)
 
         lr = np.zeros(n, dtype=np.float64)
         if n > 1:
@@ -330,8 +363,9 @@ class _AssetSignalTracker:
         *,
         last_ts: object,
         raw_len: int,
+        overheated: bool = False,
     ) -> tuple[bool, float, float, str]:
-        self._advance_valid_bar(p0, o0, h0, l0, update_lr_buf=True)
+        self._advance_valid_bar(p0, o0, h0, l0, update_lr_buf=True, overheated=overheated)
         self._raw_len = raw_len
         self._last_ts = last_ts
         rv = self._compute_vol_from_buf()
@@ -342,7 +376,13 @@ class _AssetSignalTracker:
 class PortfolioAllocator:
     """Active multi-asset trend-filtered Inverse-Volatility Risk Parity allocator."""
 
-    def __init__(self, config: AppConfig, calendar: MarketCalendar) -> None:
+    def __init__(
+        self,
+        config: AppConfig,
+        calendar: MarketCalendar,
+        *,
+        deriv_provider: DerivativesSignalProvider | None = None,
+    ) -> None:
         self.config = config
         self.calendar = calendar
         bars_per_year = calendar.bars_per_year(config.data.timeframe)
@@ -350,6 +390,12 @@ class PortfolioAllocator:
             config.portfolio.warmup_bars
             if config.portfolio.warmup_bars is not None
             else config.strategy.trend_slow_window
+        )
+        ov_cfg = config.portfolio.derivatives_overlay
+        self._deriv_provider: DerivativesSignalProvider | None = (
+            deriv_provider
+            if deriv_provider is not None
+            else (DerivativesSignalProvider(ov_cfg, config.instruments) if ov_cfg.enabled else None)
         )
         self._trackers: dict[str, _AssetSignalTracker] = {
             inst.id: _AssetSignalTracker(
@@ -368,6 +414,8 @@ class PortfolioAllocator:
                 chandelier_overext_pct=config.strategy.chandelier_overext_pct,
                 chandelier_window_bars=config.strategy.chandelier_window_bars,
                 chandelier_tr_bars=config.strategy.chandelier_tr_bars,
+                overheat_chandelier_mult=(ov_cfg.overheat_chandelier_mult if ov_cfg.enabled else None),
+                overheat_chandelier_overext_pct=ov_cfg.overheat_chandelier_overext_pct,
             )
             for inst in config.instruments
         }
@@ -404,6 +452,7 @@ class PortfolioAllocator:
         active_signals: dict[str, bool] = {}
         realized_vols: dict[str, float] = {}
         xsmom_scores: dict[str, float] = {}
+        lev_mults: dict[str, float] = {}
         reasons: dict[str, str] = {}
         current_weights: dict[str, float] = {}
 
@@ -415,20 +464,52 @@ class PortfolioAllocator:
             highs = self._opt_col_array(df, "high") if use_ohl else None
             lows = self._opt_col_array(df, "low") if use_ohl else None
             last_ts = df.index[-1] if len(df) > 0 else None
-            is_active, rv, xs, reason = self._trackers[inst.id].evaluate(
+            tracker = self._trackers[inst.id]
+
+            ov_flags: np.ndarray | None = None
+            ov_last = False
+            w_mult = 1.0
+            lev_tag = ""
+            if self._deriv_provider is not None and len(df) > 0:
+                is_fast_inc = (
+                    tracker._initialized
+                    and len(df) == tracker._raw_len + 1
+                    and last_ts != tracker._last_ts
+                )
+                if is_fast_inc:
+                    sig = self._deriv_provider.evaluate_bar(inst, last_ts)
+                    ov_last = sig.overheat
+                    w_mult = sig.weight_mult
+                    fb = sig.fallback_neutral
+                else:
+                    ov_flags, wm_arr, fb = self._deriv_provider.evaluate_index(
+                        inst, pd.DatetimeIndex(df.index)
+                    )
+                    ov_last = bool(ov_flags[-1]) if len(ov_flags) > 0 else False
+                    w_mult = float(wm_arr[-1]) if len(wm_arr) > 0 else 1.0
+                if fb and not self._deriv_provider.is_excluded(inst):
+                    lev_tag = " | LEV_FALLBACK"
+                elif ov_last:
+                    lev_tag = f" | LEV_OVERHEAT({w_mult:.2f}x)"
+                elif w_mult > 1.0:
+                    lev_tag = f" | NEG_FUND_BOOST({w_mult:.2f}x)"
+
+            is_active, rv, xs, reason = tracker.evaluate(
                 prices=prices,
                 last_ts=last_ts,
                 raw_len=len(df),
                 opens=opens,
                 highs=highs,
                 lows=lows,
+                overheat_flags=ov_flags,
+                overheat_last=ov_last,
             )
             active_signals[inst.id] = is_active
             realized_vols[inst.id] = rv
             xsmom_scores[inst.id] = xs
-            reasons[inst.id] = (
-                f"{reason} | xsmom={xs:.2f}" if pf_cfg.xsmom_power > 0.0 else reason
-            )
+            lev_mults[inst.id] = w_mult
+            base_reason = f"{reason} | xsmom={xs:.2f}" if pf_cfg.xsmom_power > 0.0 else reason
+            reasons[inst.id] = f"{base_reason}{lev_tag}"
 
             qty = portfolio.position_qty(inst.id)
             px = quotes[inst.id].last if inst.id in quotes else 0.0
@@ -452,6 +533,7 @@ class PortfolioAllocator:
                         w_raw = 1.0 / max(rv, pf_cfg.vol_floor)
                         if pf_cfg.xsmom_power > 0.0:
                             w_raw *= xsmom_scores[inst_id] ** pf_cfg.xsmom_power
+                        w_raw *= lev_mults[inst_id]
                         inv[inst_id] = w_raw
                 inv_sum = sum(inv.values())
                 if inv_sum > 0:

@@ -103,6 +103,9 @@ def test_portfolio_config_validation_and_production_yaml() -> None:
     assert cfg_5.portfolio.max_weight_per_asset == pytest.approx(0.50)
     assert cfg_5.portfolio.vol_lookback_bars == 336
     assert cfg_5.portfolio.xsmom_power == pytest.approx(0.25)
+    assert cfg_5.portfolio.derivatives_overlay.enabled is True
+    assert cfg_5.portfolio.derivatives_overlay.overheat_funding_z == pytest.approx(1.5)
+    assert cfg_5.portfolio.derivatives_overlay.overheat_whale_z == pytest.approx(-0.5)
     assert cfg_5.portfolio.rebalance_band == pytest.approx(0.15)
     assert cfg_5.strategy.trend_fast_window == 288
     assert cfg_5.strategy.trend_slow_window == 864
@@ -637,4 +640,255 @@ def test_xsmom_and_chandelier_cold_start_vs_incremental_and_behavior() -> None:
     assert saw_parabolic_boost is True
     assert saw_chandelier_stop is True
     assert saw_reentry is True
+
+
+def test_derivatives_overlay_sanity_failover_staleness_and_graceful_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+
+    from universal_trader.core.config import DerivativesOverlayConfig
+    from universal_trader.data.derivatives import (
+        DerivativesSignalProvider,
+        sanitize_funding_series,
+        sanitize_whale_series,
+    )
+
+    load_builtin_plugins()
+    insts = _make_instruments()  # BTC/USD, ETH/USD, XAUT/USD
+
+    # 1. Sanity filters discard zero/negative/NaN and >50% 1h whale glitches + >5%/8h funding spikes
+    t_idx = pd.date_range("2026-01-01", periods=5, freq="1h", tz="UTC")
+    raw_whale = pd.Series([40000.0, 0.0, 95000.0, 40500.0, float("nan")], index=t_idx)
+    clean_w = sanitize_whale_series(raw_whale)
+    assert list(clean_w.values) == pytest.approx([40000.0, 40500.0])
+
+    raw_fund = pd.Series([0.0001, 0.12, -0.0002, float("inf"), 0.0003], index=t_idx)
+    clean_f = sanitize_funding_series(raw_fund)
+    assert list(clean_f.values) == pytest.approx([0.0001, -0.0002, 0.0003])
+
+    # 2. Venue failover: Binance 451 geo-block -> automatically succeeds via Bybit V5 fallback
+    class _MockResp:
+        def __init__(self, status_code: int, payload: Any) -> None:
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self) -> Any:
+            return self._payload
+
+    def _mock_failover_get(self: httpx.Client, url: str, **kwargs: Any) -> _MockResp:
+        if "fapi.binance.com" in url:
+            return _MockResp(451, {"msg": "Service unavailable from restricted location"})
+        if "api.bybit.com" in url:
+            return _MockResp(
+                200,
+                {
+                    "result": {
+                        "list": [
+                            {"fundingRateTimestamp": "1767225600000", "fundingRate": "0.00025"},
+                            {"fundingRateTimestamp": "1767254400000", "fundingRate": "0.00030"},
+                        ]
+                    }
+                },
+            )
+        return _MockResp(500, [])
+
+    monkeypatch.setattr(httpx.Client, "get", _mock_failover_get)
+    ov_cfg = DerivativesOverlayConfig(enabled=True, cache_dir=str(tmp_path / "c1"), allow_network=True)
+    prov = DerivativesSignalProvider(ov_cfg, insts)
+    with httpx.Client() as client:
+        s_f = prov._fetch_funding_remote(insts[0], 1767220000000, 1767260000000, client)
+    assert len(s_f) == 2
+    assert float(s_f.iloc[-1]) == pytest.approx(0.00030)
+
+    # 3. Total network outage + empty cache -> graceful neutral fallback (identical to disabled overlay)
+    def _mock_total_outage(self: httpx.Client, url: str, **kwargs: Any) -> _MockResp:
+        raise httpx.ConnectError("Total network outage")
+
+    monkeypatch.setattr(httpx.Client, "get", _mock_total_outage)
+    idx = pd.date_range("2026-02-01", periods=80, freq="1h", tz="UTC")
+    candles = {
+        i.id: pd.DataFrame(
+            {
+                "open": np.linspace(100.0, 130.0, 80),
+                "high": np.linspace(101.0, 131.0, 80),
+                "low": np.linspace(99.0, 129.0, 80),
+                "close": np.linspace(100.0, 130.0, 80),
+                "volume": np.full(80, 50.0),
+            },
+            index=idx,
+        )
+        for i in insts
+    }
+    pf = PortfolioState(
+        timestamp=idx[-1].to_pydatetime(),
+        cash=10000.0,
+        equity=10000.0,
+        quote_currency="USD",
+        high_water_mark=10000.0,
+    )
+    quotes = {
+        i.id: Quote(instrument_id=i.id, timestamp=idx[-1].to_pydatetime(), bid=130.0, ask=130.0, last=130.0)
+        for i in insts
+    }
+
+    cfg_on = AppConfig(
+        name="test_graceful_on",
+        instrument=insts[0],
+        instruments=insts,
+        portfolio=PortfolioConfig(
+            vol_lookback_bars=36,
+            vol_min_bars=12,
+            warmup_bars=40,
+            xsmom_power=0.25,
+            derivatives_overlay=DerivativesOverlayConfig(
+                enabled=True, cache_dir=str(tmp_path / "empty_cache"), allow_network=True
+            ),
+        ),
+        data=DataConfig(provider="bitfinex", timeframe="1h"),
+        strategy=StrategyConfig(type="ema_trend", trend_fast_window=10, trend_slow_window=30),
+        risk=RiskConfig(max_exposure_pct=0.98),
+    )
+    cfg_off = cfg_on.model_copy(
+        update={
+            "portfolio": cfg_on.portfolio.model_copy(
+                update={"derivatives_overlay": DerivativesOverlayConfig(enabled=False)}
+            )
+        }
+    )
+    cal = MarketCalendar("24/7")
+    dec_on = PortfolioAllocator(cfg_on, cal).evaluate(candles, pf, quotes)
+    dec_off = PortfolioAllocator(cfg_off, cal).evaluate(candles, pf, quotes)
+
+    assert dec_on.active_signals == dec_off.active_signals
+    for i in insts:
+        assert dec_on.target_weights[i.id] == pytest.approx(dec_off.target_weights[i.id])
+    assert "LEV_FALLBACK" in dec_on.reasons["BTC/USD"]
+    assert "LEV_FALLBACK" not in dec_on.reasons["XAUT/USD"]  # Gold is excluded!
+
+
+def test_derivatives_overlay_d3_signals_and_incremental_equivalence(tmp_path: Path) -> None:
+    from universal_trader.core.config import DerivativesOverlayConfig
+
+    load_builtin_plugins()
+    insts = _make_instruments()  # BTC/USD, ETH/USD, XAUT/USD
+    cache_dir = tmp_path / "deriv_cache"
+    cache_dir.mkdir(parents=True)
+
+    # Create 120 hours of synthetic history:
+    # - BTC funding spikes high in final 24h while BTC whale longs drop sharply -> LEV_OVERHEAT
+    # - ETH funding goes negative in final 24h -> NEG_FUND_BOOST
+    idx = pd.date_range("2026-03-01", periods=120, freq="1h", tz="UTC")
+    btc_f = np.concatenate([np.full(96, 0.0001), np.full(24, 0.0012)])
+    eth_f = np.concatenate([np.full(96, 0.0001), np.full(24, -0.0003)])
+    whale_l = np.concatenate([np.linspace(45000.0, 45200.0, 96), np.linspace(45000.0, 38000.0, 24)])
+
+    pd.DataFrame({"timestamp": idx, "funding_rate": btc_f}).to_parquet(
+        cache_dir / "funding_BTC_USD.parquet", index=False
+    )
+    pd.DataFrame({"timestamp": idx, "funding_rate": eth_f}).to_parquet(
+        cache_dir / "funding_ETH_USD.parquet", index=False
+    )
+    pd.DataFrame({"timestamp": idx, "long_pos": whale_l}).to_parquet(
+        cache_dir / "bfx_margin_BTC_USD.parquet", index=False
+    )
+
+    cfg = AppConfig(
+        name="test_d3_equivalence",
+        instrument=insts[0],
+        instruments=insts,
+        portfolio=PortfolioConfig(
+            max_weight_per_asset=0.60,
+            max_total_exposure=0.98,
+            vol_lookback_bars=36,
+            vol_min_bars=12,
+            warmup_bars=40,
+            xsmom_power=0.25,
+            derivatives_overlay=DerivativesOverlayConfig(
+                enabled=True,
+                funding_ema_bars=6,
+                zscore_window_bars=60,
+                zscore_min_bars=24,
+                whale_change_bars=12,
+                overheat_funding_z=1.2,
+                overheat_whale_z=-0.5,
+                overheat_weight_mult=0.50,
+                overheat_chandelier_mult=2.5,
+                overheat_chandelier_overext_pct=0.10,
+                neg_funding_threshold=-0.00005,
+                neg_funding_boost=1.30,
+                max_staleness_hours=18.0,
+                cache_dir=str(cache_dir),
+                allow_network=False,
+            ),
+        ),
+        data=DataConfig(provider="bitfinex", timeframe="1h"),
+        strategy=StrategyConfig(
+            type="ema_trend",
+            trend_fast_window=10,
+            trend_slow_window=30,
+            chandelier_atr_mult=6.0,
+            chandelier_overext_pct=0.25,
+            chandelier_window_bars=48,
+            chandelier_tr_bars=6,
+        ),
+        risk=RiskConfig(max_exposure_pct=0.98),
+    )
+
+    c_up = np.linspace(100.0, 145.0, 120)
+    candles = {
+        i.id: pd.DataFrame(
+            {
+                "open": c_up * 0.999,
+                "high": c_up * 1.004,
+                "low": c_up * 0.996,
+                "close": c_up,
+                "volume": np.full(120, 100.0),
+            },
+            index=idx,
+        )
+        for i in insts
+    }
+    cal = MarketCalendar("24/7")
+    alloc_inc = PortfolioAllocator(cfg, cal)
+    pf = PortfolioState(
+        timestamp=idx[0].to_pydatetime(),
+        cash=10000.0,
+        equity=10000.0,
+        quote_currency="USD",
+        high_water_mark=10000.0,
+    )
+
+    saw_overheat = False
+    saw_neg_boost = False
+    for k in range(50, 120):
+        ts = idx[k].to_pydatetime()
+        slices = {s: df.iloc[: k + 1] for s, df in candles.items()}
+        quotes = {
+            s: Quote(
+                instrument_id=s,
+                timestamp=ts,
+                bid=float(slices[s]["close"].iloc[-1]),
+                ask=float(slices[s]["close"].iloc[-1]),
+                last=float(slices[s]["close"].iloc[-1]),
+            )
+            for s in slices
+        }
+        dec_inc = alloc_inc.evaluate(slices, pf, quotes)
+        if "LEV_OVERHEAT" in dec_inc.reasons["BTC/USD"]:
+            saw_overheat = True
+        if "NEG_FUND_BOOST" in dec_inc.reasons["ETH/USD"]:
+            saw_neg_boost = True
+
+        if k in (80, 105, 119):
+            dec_cold = PortfolioAllocator(cfg, cal).evaluate(slices, pf, quotes)
+            assert dec_inc.active_signals == dec_cold.active_signals
+            for i in insts:
+                assert dec_inc.target_weights[i.id] == pytest.approx(dec_cold.target_weights[i.id])
+
+    assert saw_overheat is True
+    assert saw_neg_boost is True
+    # At k=119 both BTC and ETH have identical price/vol/xsmom, but ETH is boosted (1.3x) and BTC halved (0.5x)
+    assert dec_inc.target_weights["ETH/USD"] > dec_inc.target_weights["BTC/USD"] * 2.0
+
 

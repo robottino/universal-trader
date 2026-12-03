@@ -248,6 +248,27 @@ class WalkForwardConfig(BaseModel):
         return self
 
 
+class DerivativesOverlayConfig(BaseModel):
+    """Optional D3 derivatives leverage overlay (Perpetual Funding + Bitfinex BTC Whale Margin)."""
+
+    enabled: bool = False
+    excluded_bases: list[str] = Field(default_factory=lambda: ["XAUT", "PAXG"])
+    funding_ema_bars: int = Field(default=72, ge=1)
+    zscore_window_bars: int = Field(default=1440, ge=48)
+    zscore_min_bars: int = Field(default=240, ge=24)
+    whale_change_bars: int = Field(default=168, ge=1)
+    overheat_funding_z: float = Field(default=1.5)
+    overheat_whale_z: float = Field(default=-0.5)
+    overheat_weight_mult: float = Field(default=0.5, gt=0.0, le=1.0)
+    overheat_chandelier_mult: float | None = Field(default=3.5, gt=0.0)
+    overheat_chandelier_overext_pct: float = Field(default=0.10, ge=0.0, le=5.0)
+    neg_funding_threshold: float = Field(default=-0.00005, le=0.0)
+    neg_funding_boost: float = Field(default=1.3, ge=1.0, le=3.0)
+    max_staleness_hours: float = Field(default=18.0, gt=0.0)
+    cache_dir: str = "data_cache/derivatives"
+    allow_network: bool = True
+
+
 class PortfolioConfig(BaseModel):
     """Multi-asset portfolio allocation & rebalancing parameters."""
 
@@ -259,6 +280,7 @@ class PortfolioConfig(BaseModel):
     vol_floor: float = Field(default=0.10, gt=0.0)
     xsmom_power: float = Field(default=0.0, ge=0.0, le=2.0)
     xsmom_lookback_bars: int | None = Field(default=None, ge=2)
+    derivatives_overlay: DerivativesOverlayConfig = Field(default_factory=DerivativesOverlayConfig)
     rebalance_band: float = Field(default=0.12, ge=0.0, le=1.0)
     entry_min_weight: float = Field(default=0.05, ge=0.0, le=1.0)
     exit_weight_threshold: float = Field(default=0.01, ge=0.0, le=1.0)

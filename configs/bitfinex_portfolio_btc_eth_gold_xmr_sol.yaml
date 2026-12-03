@@ -1,11 +1,11 @@
 # Portafoglio Multi-Asset a 5 Strumenti su Bitfinex: BTC + ETH + Oro (XAUT) + Monero (XMR) + Solana (SOL)
 #
 # Validazione 2021–2026 ($25.000 iniziali, 0% fee spot Bitfinex + 2bps spread + 5bps slippage):
-#   ROI Totale: +2.514,9% ($653.718) | Sharpe: 1,61 | MaxDD: 34,1% | 666 eseguiti (~9,4/mese)
+#   ROI Totale: +2.706,5% ($701.617) | Sharpe: 1,65 | MaxDD: 34,1% | 743 eseguiti (~10,5/mese)
 #
 # Strategia: EMA Trend 12d/36d (288h/864h, isteresi 1.7%) + Filtro Macro EMA 180d (4320h, isteresi 3.5%)
-#            + Chandelier Parabolic Stop (6x ATR_24h oltre +25% sopra EMA_slow)
-# Allocazione: Inverse-Volatility 14d + XSMOM Relative Strength (gamma=0.25, cap 50%, max 98% investito)
+#            + Chandelier Parabolic Stop (6x ATR_24h >+25%, ristretto a 3.5x >+10% su surriscaldamento leva)
+# Allocazione: Inverse-Volatility 14d + XSMOM (gamma=0.25) + Overlay Leva Derivati D3 (graceful fallback)
 # Dati: Candele 1h dirette da Bitfinex v2 API (nessuna API key richiesta per i dati storici/live)
 #
 # Utilizzo:
@@ -109,6 +109,22 @@ portfolio:
   vol_min_bars: 24
   vol_floor: 0.10                  # pavimento volatilita' annualizzata 10%
   xsmom_power: 0.25                # tilt Forza Relativa XSMOM (Ret_14g / Vol)^0.25
+  derivatives_overlay:             # Overlay Leva Derivati D3 con cache locale + graceful fallback neutro
+    enabled: true
+    excluded_bases: ["XAUT", "PAXG"]
+    funding_ema_bars: 72           # EMA 3 giorni sul funding rate 8h
+    zscore_window_bars: 1440       # finestra rolling 60 giorni (1440h) per Z-score adattivo
+    zscore_min_bars: 240
+    whale_change_bars: 168         # variazione a 7 giorni (168h) dei Margin Long BTC su Bitfinex
+    overheat_funding_z: 1.5        # euforia retail sui perpetual (Fund Z > +1.5)
+    overheat_whale_z: -0.5         # scarico balene Bitfinex (BTC Whale Z < -0.5)
+    overheat_weight_mult: 0.50     # rotazione difensiva pre-cap (0.5x) sulla coin surriscaldata
+    overheat_chandelier_mult: 3.5  # stringe Chandelier da 6x a 3.5x ATR_24h su eccesso di leva
+    overheat_chandelier_overext_pct: 0.10
+    neg_funding_threshold: -0.00005
+    neg_funding_boost: 1.30        # boost short-squeeze (1.3x pre-cap) su funding negativo in trend BULL
+    max_staleness_hours: 18.0      # se API/cache più vecchia di 18h -> fallback automatico neutro
+    cache_dir: "data_cache/derivatives"
   rebalance_band: 0.15             # ribilancia solo se scostamento >= 15% (riduce turnover inutile tra 5 asset)
   entry_min_weight: 0.05
   exit_weight_threshold: 0.01

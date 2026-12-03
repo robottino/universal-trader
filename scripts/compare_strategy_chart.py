@@ -268,6 +268,7 @@ def main() -> None:
     parser.add_argument("--baseline-vol-lookback", type=int, default=None)
     parser.add_argument("--baseline-xsmom-power", type=float, default=None)
     parser.add_argument("--baseline-disable-chandelier", action="store_true")
+    parser.add_argument("--baseline-disable-derivatives", action="store_true")
     parser.add_argument("--label-new", type=str, default=None)
     parser.add_argument("--label-base", type=str, default=None)
     parser.add_argument("--title", type=str, default=None)
@@ -295,6 +296,10 @@ def main() -> None:
             pf_updates["vol_lookback_bars"] = args.baseline_vol_lookback
         if args.baseline_xsmom_power is not None:
             pf_updates["xsmom_power"] = args.baseline_xsmom_power
+        if args.baseline_disable_derivatives:
+            pf_updates["derivatives_overlay"] = cfg_new.portfolio.derivatives_overlay.model_copy(
+                update={"enabled": False}
+            )
         strat_updates: dict = {
             "trend_hysteresis_pct": args.baseline_trend_hyst,
             "macro_hysteresis_pct": args.baseline_macro_hyst,
