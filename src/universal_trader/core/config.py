@@ -280,6 +280,8 @@ class PortfolioConfig(BaseModel):
     vol_floor: float = Field(default=0.10, gt=0.0)
     xsmom_power: float = Field(default=0.0, ge=0.0, le=2.0)
     xsmom_lookback_bars: int | None = Field(default=None, ge=2)
+    top_k_active: int | None = Field(default=None, ge=1)
+    top_k_rank_hysteresis: float = Field(default=1.3, ge=1.0, le=5.0)
     derivatives_overlay: DerivativesOverlayConfig = Field(default_factory=DerivativesOverlayConfig)
     rebalance_band: float = Field(default=0.12, ge=0.0, le=1.0)
     entry_min_weight: float = Field(default=0.05, ge=0.0, le=1.0)

@@ -269,6 +269,7 @@ def main() -> None:
     parser.add_argument("--baseline-xsmom-power", type=float, default=None)
     parser.add_argument("--baseline-disable-chandelier", action="store_true")
     parser.add_argument("--baseline-disable-derivatives", action="store_true")
+    parser.add_argument("--baseline-disable-topk", action="store_true")
     parser.add_argument("--label-new", type=str, default=None)
     parser.add_argument("--label-base", type=str, default=None)
     parser.add_argument("--title", type=str, default=None)
@@ -300,6 +301,8 @@ def main() -> None:
             pf_updates["derivatives_overlay"] = cfg_new.portfolio.derivatives_overlay.model_copy(
                 update={"enabled": False}
             )
+        if args.baseline_disable_topk:
+            pf_updates["top_k_active"] = None
         strat_updates: dict = {
             "trend_hysteresis_pct": args.baseline_trend_hyst,
             "macro_hysteresis_pct": args.baseline_macro_hyst,

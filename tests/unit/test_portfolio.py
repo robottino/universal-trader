@@ -103,6 +103,8 @@ def test_portfolio_config_validation_and_production_yaml() -> None:
     assert cfg_5.portfolio.max_weight_per_asset == pytest.approx(0.50)
     assert cfg_5.portfolio.vol_lookback_bars == 336
     assert cfg_5.portfolio.xsmom_power == pytest.approx(0.25)
+    assert cfg_5.portfolio.top_k_active == 2
+    assert cfg_5.portfolio.top_k_rank_hysteresis == pytest.approx(1.30)
     assert cfg_5.portfolio.derivatives_overlay.enabled is True
     assert cfg_5.portfolio.derivatives_overlay.overheat_funding_z == pytest.approx(1.5)
     assert cfg_5.portfolio.derivatives_overlay.overheat_whale_z == pytest.approx(-0.5)
@@ -890,5 +892,68 @@ def test_derivatives_overlay_d3_signals_and_incremental_equivalence(tmp_path: Pa
     assert saw_neg_boost is True
     # At k=119 both BTC and ETH have identical price/vol/xsmom, but ETH is boosted (1.3x) and BTC halved (0.5x)
     assert dec_inc.target_weights["ETH/USD"] > dec_inc.target_weights["BTC/USD"] * 2.0
+
+
+def test_top_k_active_concentration_and_held_rank_hysteresis() -> None:
+    from universal_trader.core.models import Position
+
+    load_builtin_plugins()
+    insts = _make_instruments()  # BTC/USD, ETH/USD, XAUT/USD
+    cfg = AppConfig(
+        name="test_top_k_hysteresis",
+        instrument=insts[0],
+        instruments=insts,
+        portfolio=PortfolioConfig(
+            max_weight_per_asset=0.50,
+            max_total_exposure=0.98,
+            vol_lookback_bars=36,
+            vol_min_bars=12,
+            warmup_bars=40,
+            xsmom_power=0.25,
+            top_k_active=2,
+            top_k_rank_hysteresis=1.30,
+        ),
+        data=DataConfig(provider="bitfinex", timeframe="1h"),
+        strategy=StrategyConfig(type="ema_trend", trend_fast_window=10, trend_slow_window=30),
+        risk=RiskConfig(max_exposure_pct=0.98),
+    )
+    cal = MarketCalendar("24/7")
+    idx = pd.date_range("2026-04-01", periods=80, freq="1h", tz="UTC")
+
+    # All 3 assets in uptrend: BTC strongest (+60%), ETH second (+32%), XAUT slightly ahead of ETH (+36%, within 1.3x)
+    def _mk(end_px: float) -> pd.DataFrame:
+        c = np.linspace(100.0, end_px, 80)
+        return pd.DataFrame({"open": c, "high": c * 1.002, "low": c * 0.998, "close": c, "volume": np.full(80, 50.0)}, index=idx)
+
+    candles = {"BTC/USD": _mk(160.0), "ETH/USD": _mk(132.0), "XAUT/USD": _mk(136.0)}
+    ts = idx[-1].to_pydatetime()
+    quotes = {
+        s: Quote(instrument_id=s, timestamp=ts, bid=float(df["close"].iloc[-1]), ask=float(df["close"].iloc[-1]), last=float(df["close"].iloc[-1]))
+        for s, df in candles.items()
+    }
+
+    # Case 1: Empty portfolio -> picks BTC (+60%) and XAUT (+36%), excluding ETH (+32%) with OUT_OF_TOP_2
+    pf_empty = PortfolioState(timestamp=ts, cash=10000.0, equity=10000.0, quote_currency="USD", high_water_mark=10000.0)
+    dec_empty = PortfolioAllocator(cfg, cal).evaluate(candles, pf_empty, quotes)
+    assert dec_empty.active_signals == {"BTC/USD": True, "ETH/USD": False, "XAUT/USD": True}
+    assert dec_empty.target_weights["ETH/USD"] == pytest.approx(0.0)
+    assert "OUT_OF_TOP_2" in dec_empty.reasons["ETH/USD"]
+
+    # Case 2: ETH is already held in portfolio (>1% weight) -> 1.3x rank hysteresis keeps ETH over XAUT!
+    pf_held_eth = PortfolioState(
+        timestamp=ts,
+        cash=5000.0,
+        equity=10000.0,
+        quote_currency="USD",
+        high_water_mark=10000.0,
+        positions={
+            "ETH/USD": Position(instrument_id="ETH/USD", quantity=30.0, avg_entry_price=120.0, market_price=132.0),
+        },
+    )
+    dec_held = PortfolioAllocator(cfg, cal).evaluate(candles, pf_held_eth, quotes)
+    assert dec_held.active_signals == {"BTC/USD": True, "ETH/USD": True, "XAUT/USD": False}
+    assert dec_held.target_weights["XAUT/USD"] == pytest.approx(0.0)
+    assert "OUT_OF_TOP_2" in dec_held.reasons["XAUT/USD"]
+
 
 

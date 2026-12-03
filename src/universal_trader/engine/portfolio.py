@@ -516,6 +516,21 @@ class PortfolioAllocator:
             current_weights[inst.id] = (qty * px / equity) if equity > 0 else 0.0
 
         active_ids = [inst.id for inst in self.config.instruments if active_signals[inst.id]]
+        if pf_cfg.top_k_active is not None and len(active_ids) > pf_cfg.top_k_active:
+            held_ids = {
+                iid for iid in active_ids if current_weights[iid] > pf_cfg.exit_weight_threshold
+            }
+            active_ids = sorted(
+                active_ids,
+                key=lambda iid: xsmom_scores[iid]
+                * (pf_cfg.top_k_rank_hysteresis if iid in held_ids else 1.0),
+                reverse=True,
+            )[: pf_cfg.top_k_active]
+            selected_set = set(active_ids)
+            for inst in self.config.instruments:
+                if active_signals[inst.id] and inst.id not in selected_set:
+                    active_signals[inst.id] = False
+                    reasons[inst.id] = f"{reasons[inst.id]} | OUT_OF_TOP_{pf_cfg.top_k_active}"
         target_weights: dict[str, float] = {inst.id: 0.0 for inst in self.config.instruments}
 
         if active_ids:
