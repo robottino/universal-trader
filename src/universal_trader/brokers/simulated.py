@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from datetime import UTC, datetime
 
 from universal_trader.core.config import FeeModelConfig
+from universal_trader.core.logging import get_logger
 from universal_trader.core.models import (
     ApprovedOrder,
     Candle,
@@ -19,6 +21,8 @@ from universal_trader.core.models import (
     ensure_utc,
 )
 from universal_trader.core.registry import register_broker
+
+logger = get_logger(__name__)
 
 
 @register_broker("simulated")
@@ -100,10 +104,24 @@ class SimulatedBroker:
         bars: dict[str, Candle],
         instruments: Sequence[Instrument],
     ) -> list[FillResult]:
-        """Advance multi-asset simulation clock and execute queued next_open orders (SELLs before BUYs)."""
-        self._current_bars.update(bars)
-        if bars:
-            self._current_bar = next(iter(bars.values()))
+        """Advance multi-asset simulation clock and execute queued next_open orders (SELLs before BUYs).
+
+        If an instrument disappears (delisting / prolonged suspension), any open position is
+        force-liquidated at its last valid known close and its stale bar is evicted so no
+        phantom quotes or zombie positions persist.
+        """
+        valid_bars = {
+            inst_id: bar
+            for inst_id, bar in bars.items()
+            if math.isfinite(bar.open)
+            and bar.open > 0.0
+            and math.isfinite(bar.close)
+            and bar.close > 0.0
+        }
+        prev_bars = dict(self._current_bars)
+        self._current_bars.update(valid_bars)
+        if valid_bars:
+            self._current_bar = next(iter(valid_bars.values()))
         executed: list[FillResult] = []
         if self._pending_orders:
             queue = list(self._pending_orders)
@@ -112,8 +130,9 @@ class SimulatedBroker:
             sells = [(o, inst) for o, inst in queue if o.side == OrderSide.SELL]
             buys = [(o, inst) for o, inst in queue if o.side != OrderSide.SELL]
             for pending_order, inst in [*sells, *buys]:
-                inst_bar = bars.get(inst.id) or self._current_bars.get(inst.id)
+                inst_bar = valid_bars.get(inst.id)
                 if inst_bar is None:
+                    # Asset is unlisted/delisted on this bar: never execute a BUY; any open position is liquidated below
                     continue
                 fill = self._execute_at_price(
                     order=pending_order,
@@ -122,6 +141,60 @@ class SimulatedBroker:
                     fill_ts=inst_bar.timestamp,
                 )
                 executed.append(fill)
+
+        # Handle delisted / suspended instruments absent from valid_bars:
+        # force-liquidate any open holding at last known valid close and evict stale bar.
+        step_ts = (
+            max(b.timestamp for b in valid_bars.values())
+            if valid_bars
+            else (self._current_bar.timestamp if self._current_bar is not None else datetime.now(UTC))
+        )
+        for inst in instruments:
+            if inst.id in valid_bars:
+                continue
+            prev_bar = prev_bars.get(inst.id)
+            pdata = self.positions.get(inst.id)
+            open_qty = pdata["quantity"] if pdata is not None else 0.0
+            if open_qty > 0.0:
+                liq_px = (
+                    prev_bar.close
+                    if (prev_bar is not None and math.isfinite(prev_bar.close) and prev_bar.close > 0.0)
+                    else (pdata["avg_entry_price"] if pdata is not None else 0.0)
+                )
+                if math.isfinite(liq_px) and liq_px > 0.0:
+                    logger.warning(
+                        "Force-liquidating %.8g %s at last known price %.4f due to delisting/suspension @ %s",
+                        open_qty,
+                        inst.id,
+                        liq_px,
+                        step_ts.isoformat(),
+                    )
+                    liq_order = ApprovedOrder(
+                        instrument_id=inst.id,
+                        timestamp=step_ts,
+                        side=OrderSide.SELL,
+                        quantity=open_qty,
+                        estimated_price=liq_px,
+                        estimated_notional=open_qty * liq_px,
+                        estimated_fee=self._compute_fee(open_qty * liq_px),
+                        estimated_slippage=open_qty * liq_px * (self.slippage_bps / 10_000.0),
+                        reason="DELISTING_LIQUIDATION",
+                    )
+                    fill = self._execute_at_price(
+                        order=liq_order,
+                        instrument=inst,
+                        base_price=liq_px,
+                        fill_ts=step_ts,
+                    )
+                    fill = fill.model_copy(
+                        update={"raw_response": {**fill.raw_response, "delisting_liquidation": True}}
+                    )
+                    # Replace last appended fill with annotated copy
+                    if self.fills and self.fills[-1].order_id == fill.order_id:
+                        self.fills[-1] = fill
+                    executed.append(fill)
+            self._current_bars.pop(inst.id, None)
+
         pf = self.get_multi_portfolio(instruments)
         if pf.equity > self.high_water_mark:
             self.high_water_mark = pf.equity
@@ -135,10 +208,27 @@ class SimulatedBroker:
             self._current_bars[instrument_id] = bar
 
     def get_quote(self, instrument: Instrument) -> Quote:
-        bar = self._current_bars.get(instrument.id) or self._current_bar
-        if bar is None:
-            raise RuntimeError("SimulatedBroker has no active bar; call on_new_bar or set_current_bar first")
+        if self._current_bars:
+            bar = self._current_bars.get(instrument.id)
+        else:
+            bar = self._current_bar
+        if bar is None or not (math.isfinite(bar.close) and bar.close > 0.0):
+            raise RuntimeError(
+                f"SimulatedBroker has no active bar for '{instrument.id}'; "
+                "instrument may not be listed yet or call on_new_bar/on_new_bars first"
+            )
         return self._quote_from_price(instrument, bar.close, bar.timestamp)
+
+    def get_quotes(self, instruments: Sequence[Instrument]) -> dict[str, Quote]:
+        """Return quotes only for instruments that currently have a valid active market bar."""
+        quotes: dict[str, Quote] = {}
+        for inst in instruments:
+            bar = self._current_bars.get(inst.id)
+            if bar is None and not self._current_bars and len(instruments) == 1:
+                bar = self._current_bar
+            if bar is not None and math.isfinite(bar.close) and bar.close > 0.0:
+                quotes[inst.id] = self._quote_from_price(inst, bar.close, bar.timestamp)
+        return quotes
 
     def get_portfolio(self, instrument: Instrument, quote: Quote | None = None) -> PortfolioState:
         quotes = {instrument.id: quote} if quote is not None else None
@@ -231,6 +321,8 @@ class SimulatedBroker:
         base_price: float,
         fill_ts: datetime,
     ) -> FillResult:
+        if not (math.isfinite(base_price) and base_price > 0.0):
+            raise ValueError(f"SimulatedBroker cannot execute '{instrument.id}' at invalid price {base_price!r}")
         self._order_seq += 1
         order_id = f"sim-{self._order_seq}"
         half_spread = self.spread_bps / 20_000.0

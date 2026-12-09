@@ -83,7 +83,8 @@ def compute_performance_metrics(
     final_eq = float(eq[-1])
 
     total_roi = (final_eq / initial_eq - 1.0) if initial_eq > 0 else 0.0
-    bh_roi = (float(bh[-1]) / float(bh[0]) - 1.0) if len(bh) > 0 and bh[0] > 0 else 0.0
+    valid_bh = bh[np.isfinite(bh) & (bh > 0.0)]
+    bh_roi = (float(valid_bh[-1]) / float(valid_bh[0]) - 1.0) if len(valid_bh) >= 2 else 0.0
     outperformance = total_roi - bh_roi
 
     bars_per_year = float(calendar.bars_per_year(timeframe))

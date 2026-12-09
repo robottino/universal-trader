@@ -10,7 +10,7 @@ import math
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import numpy as np
@@ -18,7 +18,7 @@ import pandas as pd
 
 from universal_trader.brokers.local_paper import LocalPaperBroker
 from universal_trader.brokers.simulated import SimulatedBroker
-from universal_trader.core.calendar import MarketCalendar
+from universal_trader.core.calendar import MarketCalendar, parse_timeframe
 from universal_trader.core.config import AppConfig
 from universal_trader.core.logging import get_logger
 from universal_trader.core.models import (
@@ -307,25 +307,39 @@ class _AssetSignalTracker:
                 return self._step_one(
                     p0, o0, h0, l0, last_ts=last_ts, raw_len=raw_len, overheated=ov_last
                 )
-            if self._valid_count > 0:
-                self._raw_len = raw_len
-                self._last_ts = last_ts
-                rv_cur = self._compute_vol_from_buf()
-                return self._active, rv_cur, self._compute_xsmom_score(rv_cur), self._format_reason(self._active, rv_cur)
+            # Asset is currently unlisted, delisted, or suspended past max_inactive_hours:
+            # reset signal/EMA/vol state so a future relisting restarts warmup cleanly from scratch.
+            self._reset_state()
+            self._initialized = True
+            self._raw_len = raw_len
+            self._last_ts = last_ts
+            return False, 0.5, 0.05, "Inactive / delisted"
 
-        # Cold-start full strictly-causal pass over all finite positive bars in history
+        # Cold-start full strictly-causal pass over the CURRENT contiguous active episode
+        # (any NaN/non-positive bar separates a previous delisted/suspended episode from a relisting).
         self._reset_state()
-        finite_mask = np.isfinite(prices) & (prices > 0.0)
-        valid_c = prices[finite_mask]
-        n = len(valid_c)
-        if n == 0:
+        if len(prices) == 0 or not (math.isfinite(float(prices[-1])) and float(prices[-1]) > 0.0):
+            self._initialized = True
+            self._raw_len = raw_len
+            self._last_ts = last_ts
             return False, 0.5, 0.05, "No valid price bars"
 
-        valid_o = opens[finite_mask] if opens is not None and len(opens) == len(prices) else None
-        valid_h = highs[finite_mask] if highs is not None and len(highs) == len(prices) else None
-        valid_l = lows[finite_mask] if lows is not None and len(lows) == len(prices) else None
+        finite_mask = np.isfinite(prices) & (prices > 0.0)
+        invalid_positions = np.flatnonzero(~finite_mask)
+        ep_start = int(invalid_positions[-1]) + 1 if len(invalid_positions) > 0 else 0
+        valid_c = prices[ep_start:]
+        n = len(valid_c)
+        if n == 0:
+            self._initialized = True
+            self._raw_len = raw_len
+            self._last_ts = last_ts
+            return False, 0.5, 0.05, "No valid price bars"
+
+        valid_o = opens[ep_start:] if opens is not None and len(opens) == len(prices) else None
+        valid_h = highs[ep_start:] if highs is not None and len(highs) == len(prices) else None
+        valid_l = lows[ep_start:] if lows is not None and len(lows) == len(prices) else None
         valid_ov = (
-            overheat_flags[finite_mask]
+            overheat_flags[ep_start:]
             if overheat_flags is not None and len(overheat_flags) == len(prices)
             else None
         )
@@ -458,7 +472,19 @@ class PortfolioAllocator:
 
         equity = portfolio.equity
         for inst in self.config.instruments:
-            df = candles_by_id[inst.id]
+            df = candles_by_id.get(inst.id)
+            if df is None or df.empty:
+                self._trackers[inst.id]._reset_state()
+                active_signals[inst.id] = False
+                realized_vols[inst.id] = 0.5
+                xsmom_scores[inst.id] = 0.05
+                lev_mults[inst.id] = 1.0
+                reasons[inst.id] = "UNLISTED / DELISTED"
+                qty = portfolio.position_qty(inst.id)
+                q_inst = quotes.get(inst.id)
+                px = q_inst.last if (q_inst is not None and math.isfinite(q_inst.last) and q_inst.last > 0.0) else 0.0
+                current_weights[inst.id] = (qty * px / equity) if equity > 0 else 0.0
+                continue
             prices = self._price_series_array(inst, df)
             opens = self._opt_col_array(df, "open") if use_ohl else None
             highs = self._opt_col_array(df, "high") if use_ohl else None
@@ -504,15 +530,24 @@ class PortfolioAllocator:
                 overheat_flags=ov_flags,
                 overheat_last=ov_last,
             )
+            q_inst = quotes.get(inst.id)
+            has_valid_quote = q_inst is not None and math.isfinite(q_inst.last) and q_inst.last > 0.0
+            if not has_valid_quote:
+                is_active = False
+                reason = "UNLISTED / NO_QUOTE"
             active_signals[inst.id] = is_active
             realized_vols[inst.id] = rv
             xsmom_scores[inst.id] = xs
             lev_mults[inst.id] = w_mult
-            base_reason = f"{reason} | xsmom={xs:.2f}" if pf_cfg.xsmom_power > 0.0 else reason
-            reasons[inst.id] = f"{base_reason}{lev_tag}"
+            base_reason = (
+                f"{reason} | xsmom={xs:.2f}"
+                if (has_valid_quote and pf_cfg.xsmom_power > 0.0)
+                else reason
+            )
+            reasons[inst.id] = f"{base_reason}{lev_tag}" if has_valid_quote else base_reason
 
             qty = portfolio.position_qty(inst.id)
-            px = quotes[inst.id].last if inst.id in quotes else 0.0
+            px = q_inst.last if has_valid_quote and q_inst is not None else 0.0
             current_weights[inst.id] = (qty * px / equity) if equity > 0 else 0.0
 
         active_ids = [inst.id for inst in self.config.instruments if active_signals[inst.id]]
@@ -627,9 +662,17 @@ class PortfolioStepRunner:
         self.store = store
         self.notifier = notifier
 
-    def _quote_from_candles(self, inst: Instrument, candles: pd.DataFrame) -> Quote:
+    def _latest_valid_price(self, candles: pd.DataFrame) -> float | None:
+        if candles.empty:
+            return None
         col = self.config.data.price_column if self.config.data.price_column in candles.columns else "close"
         px = float(candles[col].iloc[-1])
+        return px if (math.isfinite(px) and px > 0.0) else None
+
+    def _quote_from_candles(self, inst: Instrument, candles: pd.DataFrame) -> Quote | None:
+        px = self._latest_valid_price(candles)
+        if px is None:
+            return None
         ts = ensure_utc(candles.index[-1])
         half_spread = px * (self.config.risk.spread_bps / 20_000.0)
         return Quote(
@@ -643,19 +686,36 @@ class PortfolioStepRunner:
     def _get_quotes(self, candles_by_id: dict[str, pd.DataFrame]) -> dict[str, Quote]:
         inner_broker = getattr(self.broker, "_inner", self.broker)
         if isinstance(inner_broker, LocalPaperBroker):
-            seeded = {
-                inst.id: self._quote_from_candles(inst, candles_by_id[inst.id])
-                for inst in self.config.instruments
-            }
-            inner_broker.set_quotes(seeded)
+            seeded: dict[str, Quote] = {}
+            for inst in self.config.instruments:
+                df_i = candles_by_id.get(inst.id)
+                if df_i is None or df_i.empty:
+                    continue
+                q_seed = self._quote_from_candles(inst, df_i)
+                if q_seed is not None:
+                    seeded[inst.id] = q_seed
+            if seeded:
+                inner_broker.set_quotes(seeded)
 
-        # Use batch ticker query if broker exposes get_quotes (e.g., BitfinexBroker)
+        # Use batch ticker query if broker exposes get_quotes (e.g., BitfinexBroker, SimulatedBroker)
         batch_fn = getattr(inner_broker, "get_quotes", None)
         if callable(batch_fn):
             quotes_map: dict[str, Quote] = batch_fn(self.config.instruments)
-            return quotes_map
+            return {
+                inst_id: q
+                for inst_id, q in quotes_map.items()
+                if math.isfinite(q.last) and q.last > 0.0
+            }
 
-        return {inst.id: self.broker.get_quote(inst) for inst in self.config.instruments}
+        quotes: dict[str, Quote] = {}
+        for inst in self.config.instruments:
+            df_i = candles_by_id.get(inst.id)
+            if df_i is None or self._latest_valid_price(df_i) is None:
+                continue
+            q = self.broker.get_quote(inst)
+            if math.isfinite(q.last) and q.last > 0.0:
+                quotes[inst.id] = q
+        return quotes
 
     def _get_multi_portfolio(self, quotes: dict[str, Quote]) -> PortfolioState:
         fn = getattr(self.broker, "get_multi_portfolio", None)
@@ -705,13 +765,28 @@ class PortfolioStepRunner:
         notify: bool = True,
     ) -> PortfolioStepOutcome:
         """Run one atomic multi-asset cycle: signals -> Inv-Vol weights -> risk -> SELLs -> BUYs -> audit."""
+        # Collect latest valid bar timestamp per active instrument (unlisted/delisted assets never freeze candle_ts)
+        price_col = self.config.data.price_column
+        valid_latest_ts: dict[str, datetime] = {}
         for inst in self.config.instruments:
             df = candles_by_id.get(inst.id)
             if df is None or df.empty:
-                raise ValueError(f"PortfolioStepRunner missing candles for '{inst.id}'")
+                continue
+            col = price_col if price_col in df.columns else "close"
+            s = pd.to_numeric(df[col], errors="coerce")
+            valid_mask = np.isfinite(s.to_numpy(dtype=np.float64)) & (s.to_numpy(dtype=np.float64) > 0.0)
+            if np.any(valid_mask):
+                last_valid_pos = int(np.flatnonzero(valid_mask)[-1])
+                valid_latest_ts[inst.id] = ensure_utc(df.index[last_valid_pos])
 
-        # Canonical step timestamp is the oldest latest-bar timestamp across the basket (no lookahead)
-        candle_ts = min(ensure_utc(candles_by_id[inst.id].index[-1]) for inst in self.config.instruments)
+        if not valid_latest_ts:
+            raise ValueError("PortfolioStepRunner received no valid candles for any instrument in the basket")
+
+        freshest_ts = max(valid_latest_ts.values())
+        inactive_cutoff = freshest_ts - timedelta(hours=self.config.portfolio.max_inactive_hours)
+        active_ts_list = [ts for ts in valid_latest_ts.values() if ts >= inactive_cutoff]
+        # Canonical step timestamp is the oldest latest-bar timestamp among active/non-delisted assets (no lookahead)
+        candle_ts = min(active_ts_list) if active_ts_list else freshest_ts
         eval_now = ensure_utc(now) if now is not None else datetime.now(UTC)
 
         # 1. Atomic portfolio idempotency guard
@@ -765,8 +840,15 @@ class PortfolioStepRunner:
 
             # Phase 1: Execute all SELL / reduction legs FIRST to free quote cash cleanly
             for inst in self.config.instruments:
-                df = candles_by_id[inst.id]
-                q = quotes[inst.id]
+                df = candles_by_id.get(inst.id)
+                q = quotes.get(inst.id)
+                if q is None:
+                    continue
+                if df is None or df.empty:
+                    df = pd.DataFrame(
+                        {"open": [q.last], "high": [q.last], "low": [q.last], "close": [q.last], "volume": [0.0]},
+                        index=pd.DatetimeIndex([candle_ts]),
+                    )
                 cur_qty = working_pf.position_qty(inst.id)
                 cur_val = cur_qty * q.last
                 tgt_w = decision.target_weights[inst.id]
@@ -827,7 +909,9 @@ class PortfolioStepRunner:
                 if inst.id in per_asset_outcomes:
                     continue
                 df = candles_by_id[inst.id]
-                q = quotes[inst.id]
+                q = quotes.get(inst.id)
+                if q is None:
+                    continue
                 cur_qty = working_pf.position_qty(inst.id)
                 cur_val = cur_qty * q.last
                 tgt_w = decision.target_weights[inst.id]
@@ -891,15 +975,21 @@ class PortfolioStepRunner:
         # Record HOLD intents for assets without orders so audit trail is complete
         for inst in self.config.instruments:
             if inst.id not in per_asset_outcomes:
-                q = quotes[inst.id]
+                q = quotes.get(inst.id)
+                spot_px = q.last if q is not None else 0.0
+                hold_prefix = (
+                    f"HOLD @ {decision.current_weights[inst.id]:.1%}"
+                    if q is not None
+                    else "HOLD / UNLISTED"
+                )
                 hold_intent = OrderIntent(
                     instrument_id=inst.id,
                     timestamp=candle_ts,
                     side=OrderSide.HOLD,
                     target_weight=decision.target_weights[inst.id],
                     target_fraction=0.0,
-                    signal=_dummy_signal(q.last),
-                    reason=f"HOLD @ {decision.current_weights[inst.id]:.1%} ({decision.reasons[inst.id]})",
+                    signal=_dummy_signal(spot_px),
+                    reason=f"{hold_prefix} ({decision.reasons[inst.id]})",
                 )
                 per_asset_outcomes[inst.id] = StepOutcome(
                     config_name=self.config.name,
@@ -962,6 +1052,16 @@ class PortfolioStepRunner:
                     ),
                     instrument=None,
                 )
+            for inst in self.config.instruments:
+                if inst.id not in quotes and portfolio_after.position_qty(inst.id) > 0:
+                    self.notifier.notify_alert(
+                        title=f"DELISTED / UNQUOTED ASSET HELD: {inst.id}",
+                        message=(
+                            f"Open balance {portfolio_after.position_qty(inst.id):.8g} {inst.base} "
+                            f"has no active quote on broker (possible delisting or suspension)."
+                        ),
+                        instrument=inst,
+                    )
 
         return outcome
 
@@ -981,17 +1081,68 @@ class PortfolioBacktestResult:
     yearly_returns: dict[int, float]
 
 
+def compute_max_ffill_bars(max_inactive_hours: float, timeframe: str) -> int:
+    """Convert max_inactive_hours into a strictly positive bar count for causal forward-fill."""
+    bar_seconds = max(1.0, parse_timeframe(timeframe).total_seconds())
+    return max(1, int(round((max_inactive_hours * 3600.0) / bar_seconds)))
+
+
 def align_multi_asset_candles(
     candles_by_id: dict[str, pd.DataFrame],
     instruments: list[Instrument],
     benchmark_id: str,
+    *,
+    max_ffill_bars: int | None = 96,
 ) -> dict[str, pd.DataFrame]:
-    """Align multi-asset OHLCV DataFrames onto benchmark UTC timeline strictly causally (ffill only)."""
-    base_idx = candles_by_id[benchmark_id].index
+    """Align multi-asset OHLCV DataFrames onto a unified UTC timeline strictly causally.
+
+    - Leading bars before an asset's listing stay NaN (never backfilled).
+    - Short gaps (<= max_ffill_bars, e.g. weekend zero-volume hours) are forward-filled.
+    - Trailing/interior gaps > max_ffill_bars (delisting or prolonged suspension) remain NaN
+      so delisted assets cleanly leave the basket and relisted assets restart warmup fresh.
+    - If the benchmark itself is empty or delisted early, falls back to the sorted union index
+      of all non-empty instruments.
+    """
+    non_empty_indices: list[pd.DatetimeIndex] = []
+    for inst in instruments:
+        df_i = candles_by_id.get(inst.id)
+        if df_i is not None and not df_i.empty:
+            non_empty_indices.append(pd.DatetimeIndex(df_i.index))
+    if not non_empty_indices:
+        raise ValueError("Cannot align multi-asset candles: all instrument DataFrames are empty")
+
+    bench_df = candles_by_id.get(benchmark_id)
+    base_idx: pd.DatetimeIndex
+    if bench_df is not None and not bench_df.empty:
+        base_idx = pd.DatetimeIndex(bench_df.index)
+        global_min = min(idx.min() for idx in non_empty_indices)
+        global_max = max(idx.max() for idx in non_empty_indices)
+        # If benchmark starts much later or ends earlier than other active assets (e.g. benchmark delisted),
+        # expand to the sorted union of all available timestamps.
+        if base_idx.max() < global_max or base_idx.min() > global_min:
+            union_idx = base_idx
+            for idx in non_empty_indices:
+                union_idx = union_idx.union(idx)
+            base_idx = union_idx.sort_values()
+    else:
+        union_idx = non_empty_indices[0]
+        for idx in non_empty_indices[1:]:
+            union_idx = union_idx.union(idx)
+        base_idx = union_idx.sort_values()
+
+    empty_cols = ["open", "high", "low", "close", "volume", "adj_close"]
     aligned: dict[str, pd.DataFrame] = {}
     for inst in instruments:
-        df = candles_by_id[inst.id].reindex(base_idx).ffill()
-        aligned[inst.id] = df
+        raw_df = candles_by_id.get(inst.id)
+        if raw_df is None or raw_df.empty:
+            aligned[inst.id] = pd.DataFrame(np.nan, index=base_idx, columns=empty_cols)
+            continue
+        reindexed = raw_df.reindex(base_idx)
+        aligned[inst.id] = (
+            reindexed.ffill(limit=max_ffill_bars)
+            if (max_ffill_bars is not None and max_ffill_bars > 0)
+            else reindexed
+        )
     return aligned
 
 
@@ -1019,7 +1170,16 @@ class PortfolioBacktestRunner:
         """Simulate bar-by-bar over [start, end] using SimulatedBroker + PortfolioStepRunner."""
         instruments = self.config.instruments
         benchmark = self.config.benchmark_instrument
-        aligned = align_multi_asset_candles(candles_by_id, instruments, benchmark.id)
+        max_ffill_bars = compute_max_ffill_bars(
+            self.config.portfolio.max_inactive_hours,
+            self.config.data.timeframe,
+        )
+        aligned = align_multi_asset_candles(
+            candles_by_id,
+            instruments,
+            benchmark.id,
+            max_ffill_bars=max_ffill_bars,
+        )
         common_idx = aligned[benchmark.id].index
 
         if len(common_idx) == 0:
@@ -1059,7 +1219,7 @@ class PortfolioBacktestRunner:
         price_col = self.config.data.price_column
         col_map: dict[str, dict[str, np.ndarray]] = {}
         bh_start: dict[str, float] = {}
-        first_idx = eval_indices[0]
+        eval_idx_arr = np.asarray(eval_indices, dtype=np.int64)
         for inst in instruments:
             df = aligned[inst.id]
             pcol = price_col if price_col in df.columns else "close"
@@ -1071,8 +1231,10 @@ class PortfolioBacktestRunner:
                 "close": c_arr,
                 "volume": df["volume"].to_numpy(dtype=np.float64),
             }
-            start_px = float(c_arr[first_idx])
-            bh_start[inst.id] = start_px if (math.isfinite(start_px) and start_px > 0) else 1.0
+            # Anchor Buy & Hold to the FIRST real finite positive price in the backtest window (never fabricate 1.0)
+            eval_c = c_arr[eval_idx_arr]
+            valid_c = eval_c[np.isfinite(eval_c) & (eval_c > 0.0)]
+            bh_start[inst.id] = float(valid_c[0]) if len(valid_c) > 0 else math.nan
 
         total_bars = len(eval_indices)
         if progress_callback is not None:
@@ -1090,20 +1252,21 @@ class PortfolioBacktestRunner:
                 h_val = float(arrs["high"][idx])
                 l_val = float(arrs["low"][idx])
                 v_val = float(arrs["volume"][idx])
-                if not math.isfinite(c_val) or c_val <= 0:
-                    c_val = bh_start[inst.id]
-                if not math.isfinite(o_val) or o_val <= 0:
+                slices_now[inst.id] = aligned[inst.id].iloc[: idx + 1]
+                # Never fabricate a synthetic Candle before an instrument is listed / has a valid price
+                if not (math.isfinite(c_val) and c_val > 0.0):
+                    continue
+                if not (math.isfinite(o_val) and o_val > 0.0):
                     o_val = c_val
                 bars_now[inst.id] = Candle(
                     timestamp=ts,
                     open=o_val,
-                    high=h_val if math.isfinite(h_val) else max(o_val, c_val),
-                    low=l_val if math.isfinite(l_val) else min(o_val, c_val),
+                    high=h_val if (math.isfinite(h_val) and h_val > 0.0) else max(o_val, c_val),
+                    low=l_val if (math.isfinite(l_val) and l_val > 0.0) else min(o_val, c_val),
                     close=c_val,
                     volume=max(0.0, v_val) if math.isfinite(v_val) else 0.0,
                     adj_close=c_val,
                 )
-                slices_now[inst.id] = aligned[inst.id].iloc[: idx + 1]
 
             # Execute pending next_open orders (SELLs before BUYs) at open[t]
             broker.on_new_bars(bars_now, instruments)
@@ -1129,13 +1292,21 @@ class PortfolioBacktestRunner:
                 "halted": pf.halted,
             }
             for inst in instruments:
-                px = bars_now[inst.id].close
+                bar_i = bars_now.get(inst.id)
                 qty = pf.position_qty(inst.id)
-                bh_eq = cash0 * (px / bh_start[inst.id])
-                rec[f"price_{inst.id}"] = px
-                rec[f"qty_{inst.id}"] = qty
-                rec[f"w_{inst.id}"] = (qty * px / pf.equity) if pf.equity > 0 else 0.0
-                rec[f"bh_{inst.id}"] = bh_eq
+                if bar_i is not None:
+                    px = bar_i.close
+                    b0 = bh_start[inst.id]
+                    bh_eq = cash0 * (px / b0) if (math.isfinite(b0) and b0 > 0.0) else math.nan
+                    rec[f"price_{inst.id}"] = px
+                    rec[f"qty_{inst.id}"] = qty
+                    rec[f"w_{inst.id}"] = (qty * px / pf.equity) if pf.equity > 0 else 0.0
+                    rec[f"bh_{inst.id}"] = bh_eq
+                else:
+                    rec[f"price_{inst.id}"] = math.nan
+                    rec[f"qty_{inst.id}"] = qty
+                    rec[f"w_{inst.id}"] = 0.0
+                    rec[f"bh_{inst.id}"] = math.nan
             rec["buy_and_hold_equity"] = rec[f"bh_{benchmark.id}"]
             records.append(rec)
 
@@ -1152,12 +1323,13 @@ class PortfolioBacktestRunner:
             timeframe=self.config.data.timeframe,
         )
 
-        # Per-asset Buy & Hold ROI
+        # Per-asset Buy & Hold ROI over each asset's actual listed period (ignoring pre-listing NaNs)
         asset_bh_rois: dict[str, float] = {}
         for inst in instruments:
             col = f"bh_{inst.id}"
-            s = equity_df[col]
-            asset_bh_rois[inst.id] = float(s.iloc[-1] / s.iloc[0] - 1.0) if len(s) > 0 and s.iloc[0] > 0 else 0.0
+            s_arr = equity_df[col].to_numpy(dtype=np.float64)
+            valid_s = s_arr[np.isfinite(s_arr) & (s_arr > 0.0)]
+            asset_bh_rois[inst.id] = float(valid_s[-1] / valid_s[0] - 1.0) if len(valid_s) >= 2 else 0.0
 
         # Yearly compounded returns breakdown
         yearly_returns: dict[int, float] = {}

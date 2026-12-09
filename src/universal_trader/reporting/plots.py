@@ -221,16 +221,18 @@ def plot_portfolio_backtest_report(
     out_path = Path(output_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # Resample daily for crisp visual rendering on multi-year intraday series
+    # Resample daily for crisp visual rendering on multi-year intraday series.
+    # Never forward-fill per-asset bh_* columns across NaNs so delisted/suspended assets end cleanly!
     plot_df = equity_df.resample("1D").last().dropna(how="all") if len(equity_df) > 4000 else equity_df.copy()
-    plot_df = plot_df.ffill().dropna(subset=["equity"])
+    plot_df["equity"] = plot_df["equity"].ffill()
+    plot_df = plot_df.dropna(subset=["equity"])
 
     ts = plot_df.index
     eq = plot_df["equity"].to_numpy(dtype=np.float64)
     dd_pct = (1.0 - eq / np.maximum.accumulate(eq)) * 100.0
     bh_col = f"bh_{benchmark_id}" if f"bh_{benchmark_id}" in plot_df.columns else "buy_and_hold_equity"
-    bh_bench = plot_df[bh_col].to_numpy(dtype=np.float64)
-    bh_dd_pct = (1.0 - bh_bench / np.maximum.accumulate(bh_bench)) * 100.0
+    bh_bench_s = plot_df[bh_col].astype(np.float64)
+    bh_dd_pct = ((1.0 - bh_bench_s / bh_bench_s.cummax()) * 100.0).fillna(0.0).to_numpy(dtype=np.float64)
 
     quote_ccy = instruments[0].quote_currency
     initial_eq = float(metrics.get("initial_equity", eq[0] if len(eq) > 0 else 10000.0))
@@ -273,7 +275,26 @@ def plot_portfolio_backtest_report(
         if col_name not in plot_df.columns:
             continue
         series = plot_df[col_name].to_numpy(dtype=np.float64)
-        asset_roi = (series[-1] / series[0] - 1.0) if len(series) > 0 and series[0] > 0 else 0.0
+        valid_pos = np.flatnonzero(np.isfinite(series) & (series > 0.0))
+        if len(valid_pos) == 0:
+            continue
+        first_pos = int(valid_pos[0])
+        # Compute exact B&H ROI from full-resolution equity_df so daily resampling never shifts Day-1 anchor
+        raw_series = equity_df[col_name].to_numpy(dtype=np.float64)
+        raw_valid = raw_series[np.isfinite(raw_series) & (raw_series > 0.0)]
+        asset_roi = float(raw_valid[-1] / raw_valid[0] - 1.0) if len(raw_valid) >= 2 else 0.0
+        first_valid_ts = equity_df[col_name].first_valid_index()
+        last_valid_ts = equity_df[col_name].last_valid_index()
+        late_start = first_valid_ts is not None and first_valid_ts > equity_df.index[0]
+        early_end = last_valid_ts is not None and last_valid_ts < equity_df.index[-1]
+        if late_start and early_end and first_valid_ts is not None and last_valid_ts is not None:
+            span_tag = f", {first_valid_ts.strftime('%Y-%m-%d')}..{last_valid_ts.strftime('%Y-%m-%d')}"
+        elif late_start and first_valid_ts is not None:
+            span_tag = f", from {first_valid_ts.strftime('%Y-%m-%d')}"
+        elif early_end and last_valid_ts is not None:
+            span_tag = f", until {last_valid_ts.strftime('%Y-%m-%d')}"
+        else:
+            span_tag = ""
         ax1.plot(
             ts,
             series,
@@ -281,7 +302,7 @@ def plot_portfolio_backtest_report(
             linewidth=1.35,
             alpha=0.82,
             linestyle="--",
-            label=f"{inst.base} Buy & Hold ({asset_roi:+.1%})",
+            label=f"{inst.base} Buy & Hold ({asset_roi:+.1%}{span_tag})",
         )
 
     basket_label = " + ".join(inst.base for inst in instruments)

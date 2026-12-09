@@ -955,4 +955,325 @@ def test_top_k_active_concentration_and_held_rank_hysteresis() -> None:
     assert "OUT_OF_TOP_2" in dec_held.reasons["XAUT/USD"]
 
 
+def test_portfolio_backtest_late_listed_asset_no_synthetic_price(tmp_path: Path) -> None:
+    """Late-listed assets must NEVER receive synthetic $1.00 candles/quotes or inflated B&H ROI."""
+    from universal_trader.brokers.simulated import SimulatedBroker
+    from universal_trader.core.models import Candle
+    from universal_trader.engine.portfolio import PortfolioBacktestRunner
+    from universal_trader.reporting.plots import plot_portfolio_backtest_report
+
+    btc = Instrument(
+        id="BTC/USD",
+        asset_class=AssetClass.CRYPTO,
+        base="BTC",
+        quote_currency="USD",
+        calendar="24/7",
+    )
+    newcoin = Instrument(
+        id="NEW/USD",
+        asset_class=AssetClass.CRYPTO,
+        base="NEW",
+        quote_currency="USD",
+        calendar="24/7",
+    )
+    cfg = AppConfig(
+        name="test_late_listing",
+        instrument=btc,
+        instruments=[btc, newcoin],
+        portfolio=PortfolioConfig(
+            max_weight_per_asset=0.60,
+            max_total_exposure=0.98,
+            vol_lookback_bars=12,
+            vol_min_bars=4,
+            warmup_bars=6,
+            rebalance_band=0.05,
+            min_trade_notional=10.0,
+            benchmark_instrument_id="BTC/USD",
+        ),
+        data=DataConfig(provider="bitfinex", timeframe="1h"),
+        strategy=StrategyConfig(
+            type="ema_trend",
+            trend_fast_window=3,
+            trend_slow_window=6,
+            trend_hysteresis_pct=0.005,
+            macro_ema_window=None,
+        ),
+        risk=RiskConfig(
+            max_exposure_pct=0.98,
+            max_drawdown_pct=0.50,
+            enable_fee_guard=False,
+        ),
+    )
+
+    # BTC exists for all 60 bars; NEW/USD lists at bar 25 at $15.85 and climbs to $62.06
+    idx_full = pd.date_range("2026-01-01", periods=60, freq="1h", tz="UTC")
+    btc_px = np.linspace(100.0, 130.0, 60) * (1.0 + 0.02 * np.sin(np.arange(60)))
+    btc_df = pd.DataFrame(
+        {"open": btc_px, "high": btc_px * 1.01, "low": btc_px * 0.99, "close": btc_px, "volume": np.full(60, 100.0)},
+        index=idx_full,
+    )
+
+    listing_pos = 25
+    listing_ts = idx_full[listing_pos]
+    idx_new = idx_full[listing_pos:]
+    new_px = np.linspace(15.85, 62.06, len(idx_new))
+    new_df = pd.DataFrame(
+        {"open": new_px, "high": new_px * 1.01, "low": new_px * 0.99, "close": new_px, "volume": np.full(len(idx_new), 100.0)},
+        index=idx_new,
+    )
+
+    # 1. Verify SimulatedBroker never leaks BTC's price to an unlisted asset
+    sim = SimulatedBroker(initial_cash=10000.0)
+    sim.on_new_bars(
+        {
+            "BTC/USD": Candle(
+                timestamp=idx_full[0].to_pydatetime(),
+                open=100.0,
+                high=101.0,
+                low=99.0,
+                close=100.0,
+                volume=10.0,
+            )
+        },
+        [btc, newcoin],
+    )
+    assert list(sim.get_quotes([btc, newcoin]).keys()) == ["BTC/USD"]
+    with pytest.raises(RuntimeError, match="no active bar"):
+        sim.get_quote(newcoin)
+
+    # 2. Run full multi-asset backtest across pre-listing and post-listing bars
+    runner = PortfolioBacktestRunner(config=cfg, calendar=MarketCalendar("24/7"))
+    res = runner.run({"BTC/USD": btc_df, "NEW/USD": new_df}, initial_cash=25000.0)
+    eq = res.equity_df
+
+    # Before listing: price and B&H must be strictly NaN (NEVER synthetic 1.0!) and weight must be 0
+    pre_listing = eq.loc[eq.index < listing_ts]
+    assert len(pre_listing) == listing_pos
+    assert pre_listing["price_NEW/USD"].isna().all()
+    assert pre_listing["bh_NEW/USD"].isna().all()
+    assert (pre_listing["w_NEW/USD"] == 0.0).all()
+
+    # Zero fills for NEW/USD before its listing timestamp
+    new_fills = [f for f in res.fills if f.instrument_id == "NEW/USD"]
+    assert all(f.timestamp >= listing_ts.to_pydatetime() for f in new_fills)
+    assert len(new_fills) > 0  # And it DID trade once listed and warmed up!
+
+    # Buy & Hold ROI for NEW/USD must match real listing-to-end return (~+291.5%), NOT 62.06/1.0 (+6106%)!
+    expected_new_roi = 62.06 / 15.85 - 1.0
+    assert res.asset_bh_rois["NEW/USD"] == pytest.approx(expected_new_roi, rel=1e-4)
+    assert eq.loc[listing_ts, "bh_NEW/USD"] == pytest.approx(25000.0)
+
+    # 3. Chart plotting must succeed cleanly with leading NaNs in bh_NEW/USD
+    out_png = tmp_path / "late_listing_report.png"
+    saved = plot_portfolio_backtest_report(
+        equity_df=eq,
+        metrics=res.metrics,
+        instruments=res.instruments,
+        benchmark_id=res.benchmark_id,
+        config_name=cfg.name,
+        output_path=out_png,
+    )
+    assert saved.exists() and saved.stat().st_size > 1000
+
+
+def test_portfolio_delisting_and_relisting_lifecycle_and_parity(tmp_path: Path) -> None:
+    """Cover full crypto lifecycle: late listing -> trading -> delisting liquidation -> relisting warmup reset."""
+    from universal_trader.engine.portfolio import (
+        PortfolioBacktestRunner,
+        PortfolioStepRunner,
+        align_multi_asset_candles,
+        compute_max_ffill_bars,
+    )
+    from universal_trader.brokers.simulated import SimulatedBroker
+    from universal_trader.core.models import Candle
+    from universal_trader.reporting.plots import plot_portfolio_backtest_report
+    from universal_trader.risk.manager import RiskManager
+
+    btc = Instrument(
+        id="BTC/USD",
+        asset_class=AssetClass.CRYPTO,
+        base="BTC",
+        quote_currency="USD",
+        calendar="24/7",
+    )
+    ephemeral = Instrument(
+        id="TEMP/USD",
+        asset_class=AssetClass.CRYPTO,
+        base="TEMP",
+        quote_currency="USD",
+        calendar="24/7",
+    )
+    cfg = AppConfig(
+        name="test_delist_relist",
+        instrument=btc,
+        instruments=[btc, ephemeral],
+        portfolio=PortfolioConfig(
+            max_weight_per_asset=0.60,
+            max_total_exposure=0.98,
+            vol_lookback_bars=12,
+            vol_min_bars=4,
+            warmup_bars=6,
+            max_inactive_hours=4.0,  # 4h threshold on 1h timeframe -> gaps > 4h trigger delisting/suspension
+            rebalance_band=0.05,
+            min_trade_notional=10.0,
+            benchmark_instrument_id="BTC/USD",
+        ),
+        data=DataConfig(provider="bitfinex", timeframe="1h"),
+        strategy=StrategyConfig(
+            type="ema_trend",
+            trend_fast_window=3,
+            trend_slow_window=6,
+            trend_hysteresis_pct=0.005,
+            macro_ema_window=None,
+        ),
+        risk=RiskConfig(
+            max_exposure_pct=0.98,
+            max_drawdown_pct=0.50,
+            enable_fee_guard=False,
+        ),
+    )
+
+    # 120 hourly bars for BTC; TEMP/USD exists in Episode 1 [15..45], disappears [46..74] (29h > 4h),
+    # and relists in Episode 2 [75..119] at a completely different price level!
+    idx_full = pd.date_range("2026-01-01", periods=120, freq="1h", tz="UTC")
+    btc_px = np.linspace(100.0, 140.0, 120) * (1.0 + 0.015 * np.sin(np.arange(120)))
+    btc_df = pd.DataFrame(
+        {"open": btc_px, "high": btc_px * 1.01, "low": btc_px * 0.99, "close": btc_px, "volume": np.full(120, 100.0)},
+        index=idx_full,
+    )
+
+    ep1_idx = idx_full[15:46]  # 31 bars
+    ep1_px = np.linspace(20.0, 45.0, len(ep1_idx))
+    ep1_df = pd.DataFrame(
+        {"open": ep1_px, "high": ep1_px * 1.01, "low": ep1_px * 0.99, "close": ep1_px, "volume": np.full(len(ep1_idx), 100.0)},
+        index=ep1_idx,
+    )
+
+    ep2_idx = idx_full[75:]  # 45 bars (relisted after 29h suspension!)
+    ep2_px = np.linspace(5.0, 18.0, len(ep2_idx))
+    ep2_df = pd.DataFrame(
+        {"open": ep2_px, "high": ep2_px * 1.01, "low": ep2_px * 0.99, "close": ep2_px, "volume": np.full(len(ep2_idx), 100.0)},
+        index=ep2_idx,
+    )
+    temp_df = pd.concat([ep1_df, ep2_df])
+
+    # 1. Run backtest on Episode 1 ONLY (pure delisting without relisting)
+    runner = PortfolioBacktestRunner(config=cfg, calendar=MarketCalendar("24/7"))
+    res_delist = runner.run({"BTC/USD": btc_df, "TEMP/USD": ep1_df}, initial_cash=25000.0)
+    eq_d = res_delist.equity_df
+
+    # TEMP was bought in Episode 1 and force-liquidated once ffill limit (4 bars) expired after bar 45
+    delist_cutoff_ts = idx_full[45 + 5]  # bar 50 = first NaN bar after 4-bar ffill limit
+    temp_fills_d = [f for f in res_delist.fills if f.instrument_id == "TEMP/USD"]
+    assert any(f.side == OrderSide.BUY for f in temp_fills_d)
+    assert any(f.raw_response.get("delisting_liquidation") is True for f in temp_fills_d)
+    post_delist = eq_d.loc[eq_d.index >= delist_cutoff_ts]
+    assert post_delist["price_TEMP/USD"].isna().all()
+    assert post_delist["bh_TEMP/USD"].isna().all()
+    assert (post_delist["qty_TEMP/USD"] == 0.0).all()
+    assert (post_delist["w_TEMP/USD"] == 0.0).all()
+    # Chart renders cleanly with both late listing and early delisting NaNs
+    out_png = tmp_path / "delisted_report.png"
+    saved = plot_portfolio_backtest_report(
+        equity_df=eq_d,
+        metrics=res_delist.metrics,
+        instruments=res_delist.instruments,
+        benchmark_id=res_delist.benchmark_id,
+        config_name=cfg.name,
+        output_path=out_png,
+    )
+    assert saved.exists() and saved.stat().st_size > 1000
+
+    # 2. Run backtest on Episode 1 + Suspension + Episode 2 (relisting!)
+    res_relist = runner.run({"BTC/USD": btc_df, "TEMP/USD": temp_df}, initial_cash=25000.0)
+    eq_r = res_relist.equity_df
+
+    # During suspension (bars 50..74), TEMP must be NaN with zero position
+    suspended = eq_r.loc[(eq_r.index >= idx_full[50]) & (eq_r.index < idx_full[75])]
+    assert suspended["price_TEMP/USD"].isna().all()
+    assert (suspended["qty_TEMP/USD"] == 0.0).all()
+
+    # On bar 75..78 (first bars of Episode 2, before 6-bar warmup finishes), TEMP must stay FLAT!
+    early_relist = eq_r.loc[(eq_r.index >= idx_full[75]) & (eq_r.index < idx_full[81])]
+    assert (early_relist["qty_TEMP/USD"] == 0.0).all()
+    # After Episode 2 warmup completes, TEMP resumes trading cleanly
+    ep2_buys = [f for f in res_relist.fills if f.instrument_id == "TEMP/USD" and f.side == OrderSide.BUY and f.timestamp >= idx_full[75].to_pydatetime()]
+    assert len(ep2_buys) > 0
+
+    # 3. Verify bit-for-bit parity between incremental backtest tracker and cold-start live evaluator after relisting
+    cal = MarketCalendar("24/7")
+    aligned = align_multi_asset_candles(
+        {"BTC/USD": btc_df, "TEMP/USD": temp_df},
+        [btc, ephemeral],
+        "BTC/USD",
+        max_ffill_bars=compute_max_ffill_bars(cfg.portfolio.max_inactive_hours, cfg.data.timeframe),
+    )
+    inc_alloc = PortfolioAllocator(cfg, cal)
+    for k in range(len(idx_full)):
+        slices_k = {iid: df.iloc[: k + 1] for iid, df in aligned.items()}
+        ts_k = idx_full[k].to_pydatetime()
+        q_k: dict[str, Quote] = {}
+        for iid, df_k in slices_k.items():
+            px_k = float(df_k["close"].iloc[-1])
+            if np.isfinite(px_k) and px_k > 0:
+                q_k[iid] = Quote(instrument_id=iid, timestamp=ts_k, bid=px_k, ask=px_k, last=px_k)
+        pf_k = PortfolioState(timestamp=ts_k, quote_currency="USD", cash=25000.0, equity=25000.0, high_water_mark=25000.0)
+        dec_inc = inc_alloc.evaluate(slices_k, pf_k, q_k)
+    # Cold-start evaluation at the final bar must match incremental evaluation identically!
+    cold_alloc = PortfolioAllocator(cfg, cal)
+    ts_last = idx_full[-1].to_pydatetime()
+    q_last = {
+        iid: Quote(
+            instrument_id=iid,
+            timestamp=ts_last,
+            bid=float(aligned[iid]["close"].iloc[-1]),
+            ask=float(aligned[iid]["close"].iloc[-1]),
+            last=float(aligned[iid]["close"].iloc[-1]),
+        )
+        for iid in ("BTC/USD", "TEMP/USD")
+    }
+    pf_last = PortfolioState(timestamp=ts_last, quote_currency="USD", cash=25000.0, equity=25000.0, high_water_mark=25000.0)
+    dec_cold = cold_alloc.evaluate(aligned, pf_last, q_last)
+    assert dec_inc.active_signals == dec_cold.active_signals
+    assert dec_inc.realized_vols["TEMP/USD"] == pytest.approx(dec_cold.realized_vols["TEMP/USD"], rel=1e-9)
+    assert dec_inc.target_weights["TEMP/USD"] == pytest.approx(dec_cold.target_weights["TEMP/USD"], rel=1e-9)
+
+    # 4. Live/batch resilience: delisted coin with stale candles or empty DF must NOT freeze candle_ts or block BTC
+    sim = SimulatedBroker(initial_cash=25000.0)
+    sim.on_new_bars(
+        {
+            "BTC/USD": Candle(
+                timestamp=ts_last,
+                open=float(btc_px[-1]),
+                high=float(btc_px[-1]),
+                low=float(btc_px[-1]),
+                close=float(btc_px[-1]),
+                volume=100.0,
+            )
+        },
+        [btc, ephemeral],
+    )
+    sr = PortfolioStepRunner(
+        config=cfg,
+        allocator=PortfolioAllocator(cfg, cal),
+        risk_manager=RiskManager(config=cfg.risk, calendar=cal),
+        broker=sim,
+    )
+    # Pass raw delisted ep1_df (ended 74h ago!) alongside fresh btc_df
+    step_out = sr.run_step(
+        {"BTC/USD": btc_df, "TEMP/USD": ep1_df},
+        now=ts_last,
+        check_staleness=True,
+        enforce_idempotency=False,
+        persist=False,
+        notify=False,
+    )
+    assert step_out.candle_timestamp == ts_last
+    assert step_out.active_signals["BTC/USD"] is True
+    assert step_out.active_signals["TEMP/USD"] is False
+    assert step_out.target_weights["TEMP/USD"] == pytest.approx(0.0)
+
+
+
+
 

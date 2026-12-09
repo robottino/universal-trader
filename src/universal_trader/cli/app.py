@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated
 
+import pandas as pd
 import typer
 from dotenv import load_dotenv
 from rich.console import Console
@@ -32,6 +33,7 @@ from universal_trader.core.locking import ConcurrencyLockError, ExecutionLock
 from universal_trader.core.logging import configure_logging, get_logger
 from universal_trader.core.models import OrderStatus, ensure_utc
 from universal_trader.core.registry import registry
+from universal_trader.data.utils import DataProviderError
 from universal_trader.engine.backtest import BacktestRunner
 from universal_trader.engine.factory import (
     build_broker,
@@ -48,6 +50,8 @@ from universal_trader.engine.portfolio import (
     PortfolioAllocator,
     PortfolioBacktestRunner,
     PortfolioStepRunner,
+    align_multi_asset_candles,
+    compute_max_ffill_bars,
 )
 from universal_trader.engine.runner import TradingStepRunner
 from universal_trader.engine.walkforward import WalkForwardEngine
@@ -295,17 +299,32 @@ def backtest(
     )
 
     if cfg.is_portfolio:
-        candles_by_id = {}
+        candles_by_id: dict[str, pd.DataFrame] = {}
+        fetch_errors: dict[str, str] = {}
+        empty_ohlcv = pd.DataFrame(columns=["open", "high", "low", "close", "volume", "adj_close"])
         with console.status(
             f"[cyan]Scaricamento candele multi-asset ({', '.join(i.id for i in cfg.instruments)})...[/cyan]"
         ):
             for inst in cfg.instruments:
-                candles_by_id[inst.id] = provider.fetch_ohlcv(
-                    instrument=inst,
-                    timeframe=cfg.data.timeframe,
-                    start=warmup_start,
-                    end=end_dt,
-                )
+                try:
+                    candles_by_id[inst.id] = provider.fetch_ohlcv(
+                        instrument=inst,
+                        timeframe=cfg.data.timeframe,
+                        start=warmup_start,
+                        end=end_dt,
+                    )
+                except DataProviderError as exc:
+                    logger.warning(
+                        "No OHLCV data for '%s' in [%s .. %s] (%s); treating as unlisted/delisted in window.",
+                        inst.id,
+                        warmup_start.isoformat(),
+                        end_dt.isoformat(),
+                        exc,
+                    )
+                    fetch_errors[inst.id] = str(exc)
+                    candles_by_id[inst.id] = empty_ohlcv.copy()
+        if all(df.empty for df in candles_by_id.values()):
+            raise DataProviderError(f"Failed to fetch OHLCV data for all portfolio instruments: {fetch_errors}")
 
         pf_runner = PortfolioBacktestRunner(config=cfg, calendar=calendar)
         with _create_progress() as progress:
@@ -349,8 +368,33 @@ def backtest(
             "Total Costs (Fees + Slip)",
             f"{m['total_costs']:,.2f} ({m['total_fees']:,.2f} + {m['total_slippage']:,.2f})",
         )
+        first_ts = pf_result.equity_df.index[0] if not pf_result.equity_df.empty else None
+        last_ts_eq = pf_result.equity_df.index[-1] if not pf_result.equity_df.empty else None
         for inst_id, bh_roi in pf_result.asset_bh_rois.items():
-            table.add_row(f"Buy & Hold ({inst_id})", f"{bh_roi:+.2%}")
+            bh_col = f"bh_{inst_id}"
+            first_valid = (
+                pf_result.equity_df[bh_col].first_valid_index()
+                if bh_col in pf_result.equity_df.columns
+                else None
+            )
+            last_valid = (
+                pf_result.equity_df[bh_col].last_valid_index()
+                if bh_col in pf_result.equity_df.columns
+                else None
+            )
+            late_start = first_valid is not None and first_ts is not None and first_valid > first_ts
+            early_end = last_valid is not None and last_ts_eq is not None and last_valid < last_ts_eq
+            if late_start and early_end and first_valid is not None and last_valid is not None:
+                span_note = f" ({first_valid.strftime('%Y-%m-%d')}..{last_valid.strftime('%Y-%m-%d')})"
+            elif late_start and first_valid is not None:
+                span_note = f" (from {first_valid.strftime('%Y-%m-%d')})"
+            elif early_end and last_valid is not None:
+                span_note = f" (until {last_valid.strftime('%Y-%m-%d')})"
+            elif first_valid is None:
+                span_note = " (unlisted)"
+            else:
+                span_note = ""
+            table.add_row(f"Buy & Hold ({inst_id}){span_note}", f"{bh_roi:+.2%}")
         if pf_result.yearly_returns:
             yr_summary = " | ".join(f"{yr}: {ret:+.1%}" for yr, ret in sorted(pf_result.yearly_returns.items()))
             table.add_row("Yearly Returns", yr_summary)
@@ -610,14 +654,38 @@ def trade(
             )
 
             if cfg.is_portfolio:
-                candles_by_id = {
-                    inst.id: provider.fetch_ohlcv(
-                        instrument=inst,
-                        timeframe=cfg.data.timeframe,
-                        limit=cfg.data.lookback_bars,
+                raw_candles_by_id: dict[str, pd.DataFrame] = {}
+                fetch_errors_live: dict[str, str] = {}
+                empty_ohlcv_live = pd.DataFrame(columns=["open", "high", "low", "close", "volume", "adj_close"])
+                for inst in cfg.instruments:
+                    try:
+                        raw_candles_by_id[inst.id] = provider.fetch_ohlcv(
+                            instrument=inst,
+                            timeframe=cfg.data.timeframe,
+                            limit=cfg.data.lookback_bars,
+                        )
+                    except DataProviderError as exc:
+                        logger.warning(
+                            "Could not fetch live candles for '%s' (%s); treating as unavailable/delisted.",
+                            inst.id,
+                            exc,
+                        )
+                        fetch_errors_live[inst.id] = str(exc)
+                        raw_candles_by_id[inst.id] = empty_ohlcv_live.copy()
+                if all(df.empty for df in raw_candles_by_id.values()):
+                    raise DataProviderError(
+                        f"Failed to fetch live candles for all portfolio instruments: {fetch_errors_live}"
                     )
-                    for inst in cfg.instruments
-                }
+                max_ffill = compute_max_ffill_bars(
+                    cfg.portfolio.max_inactive_hours,
+                    cfg.data.timeframe,
+                )
+                candles_by_id = align_multi_asset_candles(
+                    raw_candles_by_id,
+                    cfg.instruments,
+                    cfg.benchmark_instrument.id,
+                    max_ffill_bars=max_ffill,
+                )
                 allocator = PortfolioAllocator(cfg, calendar)
                 pf_step_runner = PortfolioStepRunner(
                     config=cfg,

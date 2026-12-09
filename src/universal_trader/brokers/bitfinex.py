@@ -191,10 +191,21 @@ class BitfinexBroker:
                 ask=ask if ask > 0 else last,
                 last=last,
             )
-        # Fallback for any instrument missing from batch response (e.g. unsupported tTEST... paper book)
+        # Fallback for any instrument missing from batch response (e.g. unsupported paper book or delisted symbol)
         for inst in instruments:
             if inst.id not in out:
-                out[inst.id] = self.get_quote(inst)
+                try:
+                    out[inst.id] = self.get_quote(inst)
+                except BrokerError as exc:
+                    msg = str(exc).lower()
+                    if "symbol: invalid" in msg or "10020" in msg or "unexpected bitfinex ticker payload" in msg:
+                        logger.warning(
+                            "Bitfinex ticker unavailable/delisted for '%s' (%s); omitting from quotes.",
+                            inst.id,
+                            exc,
+                        )
+                        continue
+                    raise
         return out
 
     def _fetch_exchange_wallets(self) -> dict[str, float]:
@@ -248,15 +259,28 @@ class BitfinexBroker:
         for inst in instruments:
             base_code = self._wallet_currency(inst.base)
             base_bal = balances.get(base_code, 0.0)
-            q = resolved_quotes[inst.id]
+            q = resolved_quotes.get(inst.id)
             if base_bal > 0:
-                positions[inst.id] = Position(
-                    instrument_id=inst.id,
-                    quantity=base_bal,
-                    avg_entry_price=q.last,
-                    market_price=q.last,
-                )
-                pos_value += base_bal * q.last
+                if q is not None:
+                    positions[inst.id] = Position(
+                        instrument_id=inst.id,
+                        quantity=base_bal,
+                        avg_entry_price=q.last,
+                        market_price=q.last,
+                    )
+                    pos_value += base_bal * q.last
+                else:
+                    logger.warning(
+                        "Bitfinex wallet holds %.8g %s but no active quote is available (delisted/suspended).",
+                        base_bal,
+                        inst.id,
+                    )
+                    positions[inst.id] = Position(
+                        instrument_id=inst.id,
+                        quantity=base_bal,
+                        avg_entry_price=0.0,
+                        market_price=0.0,
+                    )
 
         equity = quote_bal + pos_value
         return PortfolioState(
