@@ -19,7 +19,7 @@ Examples:
 from __future__ import annotations
 
 import argparse
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import matplotlib.dates as mdates
@@ -28,51 +28,42 @@ import matplotlib.ticker as mticker
 import numpy as np
 import pandas as pd
 
-from universal_trader.core.calendar import MarketCalendar
-from universal_trader.core.config import AppConfig, load_config
-from universal_trader.data.bitfinex import BitfinexDataProvider
+from universal_trader.core.calendar import MarketCalendar, parse_timeframe
+from universal_trader.core.config import AppConfig, RuntimePaths, load_config
+from universal_trader.engine.factory import build_data_provider
 from universal_trader.engine.portfolio import PortfolioBacktestResult, PortfolioBacktestRunner
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def _load_candles(cfg: AppConfig, start: datetime, end: datetime) -> dict[str, pd.DataFrame]:
-    """Load 1h candles from local caches first, falling back to BitfinexDataProvider."""
-    bfx = BitfinexDataProvider()
-    candles: dict[str, pd.DataFrame] = {}
-    warmup_start = pd.Timestamp(start) - pd.Timedelta(hours=cfg.portfolio.warmup_bars + 240)
-
-    for inst in cfg.instruments:
-        safe = inst.id.replace("/", "_")
-        candidates = [
-            ROOT / "data_cache" / "binance" / safe / f"{cfg.data.timeframe}.parquet",
-            ROOT / "data_cache" / "bitfinex" / safe / f"{cfg.data.timeframe}.parquet",
-            Path("/Users/roberto/.gemini/antigravity/brain/0c11084e-cefb-41b1-b54d-8c7f3f13ea9f/scratch/bfx_1h")
-            / f"{safe}_{cfg.data.timeframe}.parquet",
+    """Load candles EXACTLY like `utrader backtest`: same provider (cfg.data.provider), same cache,
+    same warmup window. Guarantees identical data (and numbers) between this script and the CLI/bot.
+    """
+    calendar = MarketCalendar(cfg.instrument.calendar)
+    provider = build_data_provider(cfg, RuntimePaths.resolve())
+    delta = parse_timeframe(cfg.data.timeframe)
+    pad_factor = 1.25 if calendar.is_24_7 else 2.4
+    ema_slow_need = max(
+        [
+            cfg.strategy.trend_slow_window,
+            cfg.strategy.macro_ema_window or 0,
+            cfg.portfolio.warmup_bars or 0,
+            *[sw for _, sw in cfg.strategy.ema_pairs],
         ]
-        df: pd.DataFrame | None = None
-        for p in candidates:
-            if p.exists():
-                df = pd.read_parquet(p)
-                if "timestamp" in df.columns:
-                    df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
-                    df = df.set_index("timestamp")
-                else:
-                    df.index = pd.to_datetime(df.index, utc=True)
-                df = df.sort_index()
-                break
-
-        if df is None:
-            print(f"[DATA] Fetching {inst.id} ({cfg.data.timeframe}) from Bitfinex...", flush=True)
-            df = bfx.fetch_ohlcv(
-                inst,
-                timeframe=cfg.data.timeframe,
-                start=warmup_start.to_pydatetime(),
-                end=end,
-            )
-
-        candles[inst.id] = df
-    return candles
+    )
+    warmup_bars_need = max(
+        cfg.data.lookback_bars,
+        cfg.forecaster.params.context_len + 64,
+        ema_slow_need + 64,
+    )
+    warmup_start = start - timedelta(seconds=delta.total_seconds() * warmup_bars_need * pad_factor)
+    return {
+        inst.id: provider.fetch_ohlcv(
+            instrument=inst, timeframe=cfg.data.timeframe, start=warmup_start, end=end
+        )
+        for inst in cfg.instruments
+    }
 
 
 def _compute_metrics(eq: pd.Series, initial_cash: float) -> tuple[float, float, float, float]:
@@ -93,7 +84,7 @@ def _compute_metrics(eq: pd.Series, initial_cash: float) -> tuple[float, float, 
 
 def _plot_comparison(
     res_new: PortfolioBacktestResult,
-    res_base: PortfolioBacktestResult,
+    res_base: PortfolioBacktestResult | None,
     *,
     label_new: str,
     label_base: str,
@@ -103,25 +94,27 @@ def _plot_comparison(
     output_path: Path,
 ) -> None:
     eq_new = res_new.equity_df["equity"]
-    eq_base = res_base.equity_df["equity"]
     eq_btc = res_new.equity_df["buy_and_hold_equity"]
 
     roi_n, fin_n, sh_n, dd_n = _compute_metrics(eq_new, initial_cash)
-    roi_b, fin_b, sh_b, dd_b = _compute_metrics(eq_base, initial_cash)
     roi_btc, fin_btc, _, dd_btc = _compute_metrics(eq_btc, initial_cash)
 
     # Resample to daily for clean, crisp plotting
     eq_new_d = eq_new.resample("1D").last().dropna()
-    eq_base_d = eq_base.resample("1D").last().dropna()
     eq_btc_d = eq_btc.resample("1D").last().dropna()
 
     dd_new_s = (eq_new / eq_new.cummax() - 1.0) * 100.0
-    dd_base_s = (eq_base / eq_base.cummax() - 1.0) * 100.0
     dd_btc_s = (eq_btc / eq_btc.cummax() - 1.0) * 100.0
 
     dd_new_d = dd_new_s.resample("1D").min().dropna()
-    dd_base_d = dd_base_s.resample("1D").min().dropna()
     dd_btc_d = dd_btc_s.resample("1D").min().dropna()
+
+    if res_base is not None:
+        eq_base = res_base.equity_df["equity"]
+        roi_b, fin_b, sh_b, dd_b = _compute_metrics(eq_base, initial_cash)
+        eq_base_d = eq_base.resample("1D").last().dropna()
+        dd_base_s = (eq_base / eq_base.cummax() - 1.0) * 100.0
+        dd_base_d = dd_base_s.resample("1D").min().dropna()
 
     bg_fig = "#0d1522"
     bg_ax = "#111a2b"
@@ -163,14 +156,15 @@ def _plot_comparison(
         label=f"{label_new}  |  +{roi_n:,.1f}% (${fin_n:,.0f})  •  Sharpe {sh_n:.2f}  •  MaxDD {dd_n:.1f}%",
         zorder=4,
     )
-    ax1.plot(
-        eq_base_d.index,
-        eq_base_d.values,
-        color="#2ca9ff",
-        linewidth=2.0,
-        label=f"{label_base}  |  +{roi_b:,.1f}% (${fin_b:,.0f})  •  Sharpe {sh_b:.2f}  •  MaxDD {dd_b:.1f}%",
-        zorder=3,
-    )
+    if res_base is not None:
+        ax1.plot(
+            eq_base_d.index,
+            eq_base_d.values,
+            color="#2ca9ff",
+            linewidth=2.0,
+            label=f"{label_base}  |  +{roi_b:,.1f}% (${fin_b:,.0f})  •  Sharpe {sh_b:.2f}  •  MaxDD {dd_b:.1f}%",
+            zorder=3,
+        )
     ax1.plot(
         eq_btc_d.index,
         eq_btc_d.values,
@@ -205,14 +199,15 @@ def _plot_comparison(
         label=f"Buy & Hold BTC DD (max -{dd_btc:.1f}%)",
         zorder=1,
     )
-    ax2.plot(
-        dd_base_d.index,
-        dd_base_d.values,
-        color="#2ca9ff",
-        linewidth=1.5,
-        label=f"{label_base} DD (max -{dd_b:.1f}%)",
-        zorder=2,
-    )
+    if res_base is not None:
+        ax2.plot(
+            dd_base_d.index,
+            dd_base_d.values,
+            color="#2ca9ff",
+            linewidth=1.5,
+            label=f"{label_base} DD (max -{dd_b:.1f}%)",
+            zorder=2,
+        )
     ax2.plot(
         dd_new_d.index,
         dd_new_d.values,
@@ -270,6 +265,7 @@ def main() -> None:
     parser.add_argument("--baseline-disable-chandelier", action="store_true")
     parser.add_argument("--baseline-disable-derivatives", action="store_true")
     parser.add_argument("--baseline-disable-topk", action="store_true")
+    parser.add_argument("--no-baseline", action="store_true", help="Plot only primary portfolio vs Buy & Hold BTC/USD")
     parser.add_argument("--label-new", type=str, default=None)
     parser.add_argument("--label-base", type=str, default=None)
     parser.add_argument("--title", type=str, default=None)
@@ -323,30 +319,45 @@ def main() -> None:
     res_new = PortfolioBacktestRunner(config=cfg_new, calendar=cal).run(
         candles, start=start_dt, end=end_dt, initial_cash=args.initial_cash
     )
-    print("[RUN] Backtesting baseline config...", flush=True)
-    res_base = PortfolioBacktestRunner(config=cfg_base, calendar=cal).run(
-        candles, start=start_dt, end=end_dt, initial_cash=args.initial_cash
-    )
+    res_base: PortfolioBacktestResult | None = None
+    if not args.no_baseline:
+        print("[RUN] Backtesting baseline config...", flush=True)
+        res_base = PortfolioBacktestRunner(config=cfg_base, calendar=cal).run(
+            candles, start=start_dt, end=end_dt, initial_cash=args.initial_cash
+        )
 
     t_new = cfg_new.strategy.trend_hysteresis_pct * 100.0
     m_new = cfg_new.strategy.macro_hysteresis_pct * 100.0
     t_base = cfg_base.strategy.trend_hysteresis_pct * 100.0
     m_base = cfg_base.strategy.macro_hysteresis_pct * 100.0
 
-    label_new = args.label_new or f"Dopo Fine-Tune (trend {t_new:.1f}% / macro {m_new:.1f}%)"
+    label_new = args.label_new or (
+        cfg_new.name if args.no_baseline else f"Dopo Fine-Tune (trend {t_new:.1f}% / macro {m_new:.1f}%)"
+    )
     label_base = args.label_base or f"Prima (trend {t_base:.1f}% / macro {m_base:.1f}%)"
 
     default_subject = (
-        f"{cfg_new.name} vs {cfg_base.name}"
-        if args.baseline_config is not None
-        else f"Effetto Fine-Tuning Isteresi ({len(cfg_new.instruments)} Asset)"
+        f"{cfg_new.name} vs Buy & Hold BTC/USD"
+        if args.no_baseline
+        else (
+            f"{cfg_new.name} vs {cfg_base.name}"
+            if args.baseline_config is not None
+            else f"Effetto Fine-Tuning Isteresi ({len(cfg_new.instruments)} Asset)"
+        )
     )
     title = args.title or (
         f"Confronto ({args.start[:4]}–{args.end[:4]}, ${args.initial_cash:,.0f} USD) — {default_subject}"
     )
-    subtitle = f"{label_new} vs {label_base} vs Buy & Hold BTC/USD"
+    subtitle = (
+        f"{label_new} vs Buy & Hold BTC/USD"
+        if args.no_baseline
+        else f"{label_new} vs {label_base} vs Buy & Hold BTC/USD"
+    )
 
-    for lbl, r in [(label_new, res_new), (label_base, res_base)]:
+    runs_to_log: list[tuple[str, PortfolioBacktestResult]] = [(label_new, res_new)]
+    if res_base is not None:
+        runs_to_log.append((label_base, res_base))
+    for lbl, r in runs_to_log:
         roi, fin, sh, dd = _compute_metrics(r.equity_df["equity"], args.initial_cash)
         print(
             f"[METRIC] {lbl}: Final=${fin:,.2f} | ROI=+{roi:.1f}% | Sharpe={sh:.2f} | MaxDD=-{dd:.1f}% | Fills={len(r.fills)}",

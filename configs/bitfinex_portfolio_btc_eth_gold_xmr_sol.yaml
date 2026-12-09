@@ -1,11 +1,11 @@
 # Portafoglio Multi-Asset a 5 Strumenti su Bitfinex: BTC + ETH + Oro (XAUT) + Monero (XMR) + Solana (SOL)
 #
-# Validazione 2021–2026 ($25.000 iniziali, 0% fee spot Bitfinex + 2bps spread + 5bps slippage):
-#   ROI Totale: +6.724,2% ($1.706.042) | Sharpe: 1,84 | MaxDD: 32,9% | 826 eseguiti (~11,6/mese)
+# Validazione 100% dati Bitfinex 2021–2026 ($25.000 iniziali, 0% fee spot + 2bps spread + 5bps slippage):
+#   ROI Totale: +1.175,7% ($318.921) | Sharpe: 1,35 (OOS 2024-26: 1,26) | MaxDD: 33,5%
 #
 # Strategia: EMA Trend 12d/36d (288h/864h, isteresi 1.7%) + Filtro Macro EMA 180d (4320h, isteresi 3.5%)
 #            + Chandelier Parabolic Stop (6x ATR_24h >+25%, ristretto a 3.5x >+10% su surriscaldamento leva)
-# Allocazione: Top-2 XSMOM (isteresi 1.3x) + Inverse-Volatility 14d + Overlay Leva Derivati D3 (cap 50%)
+# Allocazione: Inverse-Volatility 14d + XSMOM (gamma=0.25) + Overlay Leva Derivati D3 (cap 50%, no Top-K)
 # Dati: Candele 1h dirette da Bitfinex v2 API (nessuna API key richiesta per i dati storici/live)
 #
 # Utilizzo:
@@ -109,8 +109,8 @@ portfolio:
   vol_min_bars: 24
   vol_floor: 0.10                  # pavimento volatilita' annualizzata 10%
   xsmom_power: 0.25                # tilt Forza Relativa XSMOM (Ret_14g / Vol)^0.25
-  top_k_active: 2                  # concentra il capitale sui Top-2 leader attivi per XSMOM
-  top_k_rank_hysteresis: 1.30      # bonus 1.3x agli asset già detenuti (evita flip-flop tra 2° e 3° posto)
+  top_k_active: null               # disattivato: in OOS 2024-2026 su dati Bitfinex Top-2 peggiora 48/48 config
+  top_k_rank_hysteresis: 1.30
   derivatives_overlay:             # Overlay Leva Derivati D3 con cache locale + graceful fallback neutro
     enabled: true
     excluded_bases: ["XAUT", "PAXG"]
@@ -171,7 +171,7 @@ risk:
   enforce_market_hours: false
   max_data_age_minutes: 90
   max_exposure_pct: 0.98
-  max_drawdown_pct: 0.40           # circuit breaker sopra il MaxDD storico del 30.1%
+  max_drawdown_pct: 0.45           # circuit breaker con margine sopra il MaxDD storico su Bitfinex (33.5%)
   cash_reserve_pct: 0.005          # 0.5% riserva sicurezza su market order
   fee_model:
     pct: 0.0                       # Bitfinex 0% maker/taker fee

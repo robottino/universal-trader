@@ -103,8 +103,7 @@ def test_portfolio_config_validation_and_production_yaml() -> None:
     assert cfg_5.portfolio.max_weight_per_asset == pytest.approx(0.50)
     assert cfg_5.portfolio.vol_lookback_bars == 336
     assert cfg_5.portfolio.xsmom_power == pytest.approx(0.25)
-    assert cfg_5.portfolio.top_k_active == 2
-    assert cfg_5.portfolio.top_k_rank_hysteresis == pytest.approx(1.30)
+    assert cfg_5.portfolio.top_k_active is None
     assert cfg_5.portfolio.derivatives_overlay.enabled is True
     assert cfg_5.portfolio.derivatives_overlay.overheat_funding_z == pytest.approx(1.5)
     assert cfg_5.portfolio.derivatives_overlay.overheat_whale_z == pytest.approx(-0.5)

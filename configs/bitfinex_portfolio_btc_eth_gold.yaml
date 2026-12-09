@@ -82,7 +82,7 @@ portfolio:
   benchmark_instrument_id: "BTC/USD"
 
 data:
-  provider: binance                # oppure "bitfinex" per candele 100% dirette da Bitfinex
+  provider: bitfinex               # candele 100% dirette da Bitfinex v2 API (coerenza totale con esecuzione)
   timeframe: "1h"
   lookback_bars: 7200              # 300 giorni di storia 1h (convergenza piena EMA 200d in live)
   price_column: close

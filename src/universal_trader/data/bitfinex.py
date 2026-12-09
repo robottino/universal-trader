@@ -47,7 +47,7 @@ class BitfinexDataProvider:
         self,
         pub_url: str = "https://api-pub.bitfinex.com",
         timeout_seconds: float = 20.0,
-        max_retries: int = 4,
+        max_retries: int = 6,
     ) -> None:
         self.pub_url = pub_url.rstrip("/")
         self.timeout_seconds = timeout_seconds
@@ -77,7 +77,11 @@ class BitfinexDataProvider:
                             raise DataProviderError(f"Unexpected Bitfinex candles payload: {payload}")
                         return payload
                     if resp.status_code in {429, 500, 502, 503, 504}:
-                        backoff = min(10.0, 1.0 * (2**attempt))
+                        if resp.status_code == 429:
+                            ra = resp.headers.get("Retry-After")
+                            backoff = float(ra) if (ra and ra.isdigit()) else min(30.0, 5.0 * (attempt + 1))
+                        else:
+                            backoff = min(10.0, 1.0 * (2**attempt))
                         logger.warning("Bitfinex candles HTTP %s; retrying in %.1fs", resp.status_code, backoff)
                         time.sleep(backoff)
                         continue
@@ -122,6 +126,8 @@ class BitfinexDataProvider:
         max_pages = 200
         pages = 0
         while cursor_ms <= end_ms and pages < max_pages:
+            if pages > 0:
+                time.sleep(0.4)
             pages += 1
             # sort=1 returns candles ascending by MTS; Bitfinex max limit is 10000
             batch = self._request_candles(
