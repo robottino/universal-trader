@@ -266,3 +266,33 @@ def test_telegram_bot_poll_once_skips_stale_startup_updates(
     assert store.is_halted("bot_portfolio_test") is False  # Stale /halt was safely skipped!
     assert bot._offset == 102
     assert len(sent_replies) == 1 and "Comandi disponibili" in sent_replies[0]
+
+
+def test_telegram_bot_backup_command(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg, store, _, bot = _setup_bot_env(tmp_path)
+    store.set_halted(cfg.name, True)
+
+    captured: dict[str, Any] = {}
+
+    def _fake_send_document(file_path: Path, *, filename: str, caption: str) -> bool:
+        captured["filename"] = filename
+        captured["caption"] = caption
+        # Verify the backup file is a valid, readable SQLiteStateStore containing our state!
+        backup_store = SQLiteStateStore(file_path)
+        captured["halted_in_backup"] = backup_store.is_halted(cfg.name)
+        return True
+
+    monkeypatch.setattr(bot, "_send_document", _fake_send_document)
+
+    # Unauthorized chat must be ignored
+    assert bot.handle_text(chat_id="99999", text="/backup") is None
+    assert not captured
+
+    # Authorized chat triggers consistent WAL-safe SQLite backup document
+    reply = bot.handle_text(chat_id="77777", text="/backup")
+    assert reply is None  # Document already carries the HTML caption
+    assert captured["filename"].startswith(f"{cfg.name}_")
+    assert captured["filename"].endswith(".db")
+    assert "Backup DB" in captured["caption"]
+    assert captured["halted_in_backup"] is True
+

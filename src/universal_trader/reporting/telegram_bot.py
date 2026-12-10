@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import html
 import signal
+import sqlite3
+import tempfile
 import time
 from datetime import UTC, datetime
+from pathlib import Path
 from types import FrameType
 from typing import Any
 
@@ -41,6 +44,7 @@ _BOT_COMMANDS: list[dict[str, str]] = [
     {"command": "signals", "description": "Segnali EMA e volatilità attuali"},
     {"command": "halt", "description": "Metti in pausa nuovi acquisti (BUY)"},
     {"command": "resume", "description": "Riattiva l'operatività normale"},
+    {"command": "backup", "description": "Scarica un backup consistente del database SQLite"},
     {"command": "help", "description": "Elenco dei comandi disponibili"},
 ]
 
@@ -302,6 +306,36 @@ class TelegramBotService:
             "• Il blocco manuale è stato rimosso; i nuovi acquisti sono nuovamente abilitati."
         )
 
+    def _cmd_backup(self) -> str | None:
+        db_path = Path(self.store.db_path)
+        if not db_path.exists():
+            return f"⚠️ Database non trovato: <code>{_esc(db_path)}</code>"
+
+        now_utc = datetime.now(UTC)
+        stamp = now_utc.strftime("%Y%m%d_%H%M%S")
+        filename = f"{self.config.name}_{stamp}.db"
+
+        with tempfile.TemporaryDirectory(prefix="utrader_backup_") as tmp_dir:
+            backup_path = Path(tmp_dir) / filename
+            src = sqlite3.connect(str(db_path), timeout=15.0)
+            dst = sqlite3.connect(str(backup_path))
+            try:
+                src.backup(dst)
+            finally:
+                dst.close()
+                src.close()
+
+            size_kb = backup_path.stat().st_size / 1024.0
+            caption = (
+                f"💾 <b>Backup DB — {_esc(self.config.name)}</b>\n"
+                f"File: <code>{_esc(filename)}</code> ({size_kb:.1f} KB)\n"
+                f"Data: <code>{now_utc.strftime('%Y-%m-%d %H:%M:%S')} UTC</code>"
+            )
+            ok = self._send_document(backup_path, filename=filename, caption=caption)
+            if not ok:
+                return "🚨 <b>Errore durante l'invio del file di backup su Telegram.</b>"
+        return None
+
     def handle_text(self, chat_id: str, text: str) -> str | None:
         """Authorize chat_id and dispatch a slash command, returning HTML reply (or None if ignored)."""
         if str(chat_id).strip() != self.allowed_chat_id:
@@ -328,6 +362,8 @@ class TelegramBotService:
                 return self._cmd_halt()
             if cmd == "/resume":
                 return self._cmd_resume()
+            if cmd == "/backup":
+                return self._cmd_backup()
             return (
                 f"❓ Comando sconosciuto: <code>{_esc(cmd)}</code>\n"
                 "Invia /help per vedere l'elenco dei comandi."
@@ -365,6 +401,26 @@ class TelegramBotService:
                     logger.warning("Telegram reply HTTP %s: %s", resp.status_code, resp.text[:200])
         except Exception as exc:
             logger.warning("Telegram reply network error: %s", exc)
+
+    def _send_document(self, file_path: Path, *, filename: str, caption: str) -> bool:
+        try:
+            with file_path.open("rb") as fh, httpx.Client(timeout=60.0) as client:
+                resp = client.post(
+                    f"{self._api_base}/sendDocument",
+                    data={
+                        "chat_id": self.allowed_chat_id,
+                        "caption": caption,
+                        "parse_mode": "HTML",
+                    },
+                    files={"document": (filename, fh, "application/x-sqlite3")},
+                )
+                if resp.status_code != 200:
+                    logger.warning("Telegram sendDocument HTTP %s: %s", resp.status_code, resp.text[:200])
+                    return False
+                return True
+        except Exception as exc:
+            logger.warning("Telegram sendDocument network error: %s", exc)
+            return False
 
     def poll_once(self, *, is_initial_drain: bool = False) -> int:
         """Execute one getUpdates cycle and return number of processed commands."""
