@@ -6,16 +6,20 @@ import json
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pandas as pd
 
 from universal_trader.core.models import (
+    Instrument,
     PortfolioStepOutcome,
     StepOutcome,
     ensure_utc,
 )
+
+if TYPE_CHECKING:
+    from universal_trader.engine.universe import UniverseSnapshot
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -121,12 +125,26 @@ CREATE TABLE IF NOT EXISTS runtime_controls (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS universe_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    config_name TEXT NOT NULL,
+    period_key TEXT NOT NULL,
+    effective_at TEXT NOT NULL,
+    source TEXT NOT NULL,
+    instruments_json TEXT NOT NULL,
+    metrics_json TEXT NOT NULL,
+    survivorship_note TEXT NOT NULL DEFAULT '',
+    UNIQUE(config_name, period_key)
+);
+
 CREATE INDEX IF NOT EXISTS idx_runs_key
     ON runs(config_name, instrument_id, timeframe, candle_timestamp);
 CREATE INDEX IF NOT EXISTS idx_equity_config_ts
     ON equity_snapshots(config_name, timestamp);
 CREATE INDEX IF NOT EXISTS idx_forecasts_config_ts
     ON forecasts(config_name, candle_timestamp);
+CREATE INDEX IF NOT EXISTS idx_universe_config_period
+    ON universe_snapshots(config_name, period_key);
 """
 
 
@@ -886,3 +904,94 @@ class SQLiteStateStore:
                 round(q, 3): float(np.mean(vals)) for q, vals in sorted(coverage_hits.items())
             },
         }
+
+    # --- Dynamic Universe Snapshot Persistence ---
+
+    @staticmethod
+    def _row_to_universe_snapshot(row: sqlite3.Row) -> UniverseSnapshot:
+        from universal_trader.engine.universe import UniverseAssetMetric, UniverseSnapshot
+
+        raw_insts = json.loads(str(row["instruments_json"]))
+        raw_metrics = json.loads(str(row["metrics_json"]))
+        instruments = [Instrument.model_validate(item) for item in raw_insts]
+        metrics = [UniverseAssetMetric.from_dict(item) for item in raw_metrics]
+        return UniverseSnapshot(
+            config_name=str(row["config_name"]),
+            period_key=str(row["period_key"]),
+            effective_at=ensure_utc(str(row["effective_at"])),
+            instruments=instruments,
+            metrics=metrics,
+            source=str(row["source"]),
+            survivorship_note=str(row["survivorship_note"] or ""),
+        )
+
+    def save_universe_snapshot(self, snapshot: UniverseSnapshot) -> int:
+        """Persist or update a monthly/weekly dynamic universe snapshot."""
+        inst_json = json.dumps([inst.model_dump(mode="json") for inst in snapshot.instruments])
+        metrics_json = json.dumps([m.to_dict() for m in snapshot.metrics])
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO universe_snapshots (
+                    config_name, period_key, effective_at, source,
+                    instruments_json, metrics_json, survivorship_note
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(config_name, period_key) DO UPDATE SET
+                    effective_at = excluded.effective_at,
+                    source = excluded.source,
+                    instruments_json = excluded.instruments_json,
+                    metrics_json = excluded.metrics_json,
+                    survivorship_note = excluded.survivorship_note
+                """,
+                (
+                    snapshot.config_name,
+                    snapshot.period_key,
+                    self._iso_utc(snapshot.effective_at),
+                    snapshot.source,
+                    inst_json,
+                    metrics_json,
+                    snapshot.survivorship_note,
+                ),
+            )
+            return int(cur.lastrowid or 0)
+
+    def get_universe_snapshot(self, config_name: str, period_key: str) -> UniverseSnapshot | None:
+        """Retrieve a persisted universe snapshot for a specific (config_name, period_key)."""
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM universe_snapshots
+                WHERE config_name = ? AND period_key = ?
+                LIMIT 1
+                """,
+                (config_name, period_key),
+            ).fetchone()
+        return self._row_to_universe_snapshot(row) if row is not None else None
+
+    def get_latest_universe_snapshot(self, config_name: str) -> UniverseSnapshot | None:
+        """Retrieve the most recent persisted universe snapshot for config_name."""
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM universe_snapshots
+                WHERE config_name = ?
+                ORDER BY effective_at DESC, id DESC
+                LIMIT 1
+                """,
+                (config_name,),
+            ).fetchone()
+        return self._row_to_universe_snapshot(row) if row is not None else None
+
+    def list_universe_snapshots(self, config_name: str, limit: int = 24) -> list[UniverseSnapshot]:
+        """List persisted universe snapshots in reverse chronological order."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM universe_snapshots
+                WHERE config_name = ?
+                ORDER BY effective_at DESC, id DESC
+                LIMIT ?
+                """,
+                (config_name, int(limit)),
+            ).fetchall()
+        return [self._row_to_universe_snapshot(r) for r in rows]

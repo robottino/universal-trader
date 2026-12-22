@@ -54,6 +54,12 @@ from universal_trader.engine.portfolio import (
     compute_max_ffill_bars,
 )
 from universal_trader.engine.runner import TradingStepRunner
+from universal_trader.engine.universe import (
+    UniverseScreener,
+    UniverseSnapshot,
+    build_backtest_candidate_pool,
+    period_key_for_timestamp,
+)
 from universal_trader.engine.walkforward import WalkForwardEngine
 from universal_trader.reporting.plots import (
     plot_backtest_report,
@@ -299,17 +305,34 @@ def backtest(
     )
 
     if cfg.is_portfolio:
+        run_cfg = cfg
+        if cfg.universe.enabled:
+            with console.status("[cyan]Costruzione pool candidati Bitfinex per backtest point-in-time...[/cyan]"):
+                pool_instruments = build_backtest_candidate_pool(
+                    seed_instruments=cfg.instruments,
+                    universe_cfg=cfg.universe,
+                )
+            run_cfg = cfg.model_copy(update={"instruments": pool_instruments})
+            min_hist_start = start_dt - timedelta(
+                days=cfg.universe.min_history_days + cfg.universe.adv_window_days + 15
+            )
+            if min_hist_start < warmup_start:
+                warmup_start = min_hist_start
+
         candles_by_id: dict[str, pd.DataFrame] = {}
         fetch_errors: dict[str, str] = {}
         empty_ohlcv = pd.DataFrame(columns=["open", "high", "low", "close", "volume", "adj_close"])
-        with console.status(
-            f"[cyan]Scaricamento candele multi-asset ({', '.join(i.id for i in cfg.instruments)})...[/cyan]"
-        ):
-            for inst in cfg.instruments:
+        fetch_label = (
+            f"{len(run_cfg.instruments)} asset nel pool dinamico"
+            if cfg.universe.enabled
+            else ", ".join(i.id for i in run_cfg.instruments)
+        )
+        with console.status(f"[cyan]Scaricamento candele multi-asset ({fetch_label})...[/cyan]"):
+            for inst in run_cfg.instruments:
                 try:
                     candles_by_id[inst.id] = provider.fetch_ohlcv(
                         instrument=inst,
-                        timeframe=cfg.data.timeframe,
+                        timeframe=run_cfg.data.timeframe,
                         start=warmup_start,
                         end=end_dt,
                     )
@@ -326,7 +349,7 @@ def backtest(
         if all(df.empty for df in candles_by_id.values()):
             raise DataProviderError(f"Failed to fetch OHLCV data for all portfolio instruments: {fetch_errors}")
 
-        pf_runner = PortfolioBacktestRunner(config=cfg, calendar=calendar)
+        pf_runner = PortfolioBacktestRunner(config=run_cfg, calendar=calendar)
         with _create_progress() as progress:
             pf_stage_tasks: dict[str, TaskID] = {}
 
@@ -345,9 +368,13 @@ def backtest(
             )
 
         m = pf_result.metrics
-        qccy = cfg.instruments[0].quote_currency
-        basket_str = " + ".join(i.base for i in cfg.instruments)
-        table = Table(title=f"Portfolio Backtest — {cfg.name} ({basket_str} {cfg.data.timeframe})")
+        qccy = run_cfg.instruments[0].quote_currency
+        basket_str = (
+            f"Dynamic Universe ({len(run_cfg.instruments)} pool -> Top {run_cfg.universe.top_m_enter})"
+            if run_cfg.universe.enabled
+            else " + ".join(i.base for i in run_cfg.instruments)
+        )
+        table = Table(title=f"Portfolio Backtest — {run_cfg.name} ({basket_str} {run_cfg.data.timeframe})")
         table.add_column("Metric", style="bold cyan")
         table.add_column("Value", justify="right")
 
@@ -370,7 +397,19 @@ def backtest(
         )
         first_ts = pf_result.equity_df.index[0] if not pf_result.equity_df.empty else None
         last_ts_eq = pf_result.equity_df.index[-1] if not pf_result.equity_df.empty else None
-        for inst_id, bh_roi in pf_result.asset_bh_rois.items():
+        bh_items = list(pf_result.asset_bh_rois.items())
+        if len(bh_items) > 8:
+            avg_w_map = {
+                iid: float(pf_result.equity_df[f"w_{iid}"].fillna(0.0).mean())
+                if f"w_{iid}" in pf_result.equity_df.columns
+                else 0.0
+                for iid, _ in bh_items
+            }
+            bh_items = sorted(
+                bh_items,
+                key=lambda kv: (0 if kv[0] == pf_result.benchmark_id else 1, -avg_w_map[kv[0]], kv[0]),
+            )[:8]
+        for inst_id, bh_roi in bh_items:
             bh_col = f"bh_{inst_id}"
             first_valid = (
                 pf_result.equity_df[bh_col].first_valid_index()
@@ -405,6 +444,28 @@ def backtest(
         eq_csv = out_dir / f"backtest_{cfg.name}_equity.csv"
         pf_result.equity_df.to_csv(eq_csv)
         console.print(f"[green]Portfolio Equity CSV saved:[/green] {eq_csv}")
+
+        if pf_result.universe_history:
+            univ_rows = [
+                {
+                    "period_key": snap.period_key,
+                    "effective_at": snap.effective_at.isoformat(),
+                    "universe_size": len(snap.instruments),
+                    "instruments": ",".join(snap.instrument_ids),
+                }
+                for snap in pf_result.universe_history
+            ]
+            univ_csv = out_dir / f"backtest_{cfg.name}_universe.csv"
+            pd.DataFrame(univ_rows).to_csv(univ_csv, index=False)
+            unique_assets = sorted({iid for snap in pf_result.universe_history for iid in snap.instrument_ids})
+            avg_size = sum(len(s.instruments) for s in pf_result.universe_history) / len(pf_result.universe_history)
+            console.print(
+                f"[cyan]Dynamic Universe Audit:[/cyan] {len(pf_result.universe_history)} periods | "
+                f"avg bench size={avg_size:.1f} | {len(unique_assets)} unique assets entered"
+            )
+            console.print(f"[green]Dynamic Universe CSV saved:[/green] {univ_csv}")
+            if pf_result.universe_history[0].survivorship_note:
+                console.print(f"[yellow]Survivorship Note:[/yellow] {pf_result.universe_history[0].survivorship_note}")
 
         if not no_plot:
             chart_path = out_dir / f"backtest_{cfg.name}.png"
@@ -654,15 +715,57 @@ def trade(
             )
 
             if cfg.is_portfolio:
+                run_cfg = cfg
+                eligible_ids_live: set[str] | None = None
+                if cfg.universe.enabled:
+                    now_utc = datetime.now(UTC)
+                    cur_pkey = period_key_for_timestamp(now_utc, cfg.universe.rebalance_cadence)
+                    snap = store.get_universe_snapshot(cfg.name, cur_pkey)
+                    prev_snap = store.get_latest_universe_snapshot(cfg.name)
+                    if snap is None:
+                        screener = UniverseScreener(cfg.name, cfg.universe)
+                        try:
+                            snap = screener.refresh_live(
+                                provider=provider,
+                                seed_instruments=cfg.instruments,
+                                previous_snapshot=prev_snap,
+                                now=now_utc,
+                            )
+                            store.save_universe_snapshot(snap)
+                            logger.info(
+                                "Refreshed dynamic universe '%s' for period %s: %d instruments (%s)",
+                                cfg.name,
+                                snap.period_key,
+                                len(snap.instruments),
+                                ", ".join(snap.instrument_ids),
+                            )
+                        except Exception as exc:
+                            logger.warning(
+                                "Dynamic universe refresh failed (%s); falling back to latest snapshot.",
+                                exc,
+                            )
+                            snap = prev_snap
+
+                    if snap is not None and snap.instruments:
+                        eligible_ids_live = snap.instrument_id_set
+                        merged_insts = {inst.id: inst for inst in snap.instruments}
+                        # Keep instruments from recent snapshots/seed so multi-period close_only positions are never orphaned
+                        for hist_snap in store.list_universe_snapshots(cfg.name, limit=12):
+                            for inst in hist_snap.instruments:
+                                merged_insts.setdefault(inst.id, inst)
+                        for inst in cfg.instruments:
+                            merged_insts.setdefault(inst.id, inst)
+                        run_cfg = cfg.model_copy(update={"instruments": list(merged_insts.values())})
+
                 raw_candles_by_id: dict[str, pd.DataFrame] = {}
                 fetch_errors_live: dict[str, str] = {}
                 empty_ohlcv_live = pd.DataFrame(columns=["open", "high", "low", "close", "volume", "adj_close"])
-                for inst in cfg.instruments:
+                for inst in run_cfg.instruments:
                     try:
                         raw_candles_by_id[inst.id] = provider.fetch_ohlcv(
                             instrument=inst,
-                            timeframe=cfg.data.timeframe,
-                            limit=cfg.data.lookback_bars,
+                            timeframe=run_cfg.data.timeframe,
+                            limit=run_cfg.data.lookback_bars,
                         )
                     except DataProviderError as exc:
                         logger.warning(
@@ -677,18 +780,18 @@ def trade(
                         f"Failed to fetch live candles for all portfolio instruments: {fetch_errors_live}"
                     )
                 max_ffill = compute_max_ffill_bars(
-                    cfg.portfolio.max_inactive_hours,
-                    cfg.data.timeframe,
+                    run_cfg.portfolio.max_inactive_hours,
+                    run_cfg.data.timeframe,
                 )
                 candles_by_id = align_multi_asset_candles(
                     raw_candles_by_id,
-                    cfg.instruments,
-                    cfg.benchmark_instrument.id,
+                    run_cfg.instruments,
+                    run_cfg.benchmark_instrument.id,
                     max_ffill_bars=max_ffill,
                 )
-                allocator = PortfolioAllocator(cfg, calendar)
+                allocator = PortfolioAllocator(run_cfg, calendar)
                 pf_step_runner = PortfolioStepRunner(
-                    config=cfg,
+                    config=run_cfg,
                     allocator=allocator,
                     risk_manager=risk_manager,
                     broker=broker,
@@ -703,18 +806,20 @@ def trade(
                     force=force,
                     persist=True,
                     notify=True,
+                    eligible_ids=eligible_ids_live,
+                    exit_policy=run_cfg.universe.exit_policy,
                 )
                 if pf_outcome.skipped_idempotent:
                     console.print(
                         f"[yellow]Idempotent skip:[/yellow] candle {pf_outcome.candle_timestamp.isoformat()} "
-                        f"already processed for portfolio '{cfg.name}'."
+                        f"already processed for portfolio '{run_cfg.name}'."
                     )
                     return
 
-                mode_label = "DRY-RUN" if dry_run or cfg.mode.value == "dry_run" else cfg.mode.value.upper()
-                basket_str = " + ".join(i.base for i in cfg.instruments)
+                mode_label = "DRY-RUN" if dry_run or run_cfg.mode.value == "dry_run" else run_cfg.mode.value.upper()
+                basket_str = " + ".join(i.base for i in run_cfg.instruments)
                 console.print(
-                    f"[bold]{cfg.name}[/bold] [{mode_label}] | Portfolio ({basket_str}) @ "
+                    f"[bold]{run_cfg.name}[/bold] [{mode_label}] | Portfolio ({basket_str}) @ "
                     f"{pf_outcome.candle_timestamp.isoformat()}"
                 )
                 alloc_table = Table(show_lines=False)
@@ -724,7 +829,7 @@ def trade(
                 alloc_table.add_column("Target", justify="right")
                 alloc_table.add_column("Before -> After", justify="right")
                 alloc_table.add_column("Action")
-                for inst in cfg.instruments:
+                for inst in run_cfg.instruments:
                     sig_txt = "[green]BULL[/green]" if pf_outcome.active_signals.get(inst.id) else "[dim]FLAT[/dim]"
                     vol_txt = f"{pf_outcome.realized_vols.get(inst.id, 0.0):.1%}"
                     tgt_txt = f"{pf_outcome.target_weights.get(inst.id, 0.0):.1%}"
@@ -1056,6 +1161,95 @@ def telegram_bot(
         f"(authorized chat_id={chat_id}). Press Ctrl+C to stop."
     )
     service.run_forever()
+
+
+@app.command("refresh-universe")
+def refresh_universe(
+    config: Annotated[Path, typer.Option("--config", "-c", help="Path to YAML config")],
+    dry_run: Annotated[bool, typer.Option("--dry-run", help="Inspect universe without saving to SQLite")] = False,
+    force: Annotated[bool, typer.Option("--force", help="Force refresh even if current period snapshot exists")] = False,
+    log_level: Annotated[str, typer.Option("--log-level")] = "INFO",
+) -> None:
+    """Screen Bitfinex USD spot pairs and persist the investable universe ('panchina') snapshot."""
+    configure_logging(level=log_level)
+    cfg = load_config(config)
+    if not cfg.universe.enabled:
+        console.print(
+            f"[yellow]Config '{cfg.name}' has universe.enabled=false.[/yellow] "
+            "Enable `universe.enabled: true` in the YAML to use dynamic universe screening."
+        )
+        raise typer.Exit(code=1)
+
+    paths = RuntimePaths.resolve()
+    db_path = resolve_db_path(cfg, paths)
+    store = SQLiteStateStore(db_path)
+    provider = build_data_provider(cfg, paths)
+    now_utc = datetime.now(UTC)
+    cur_pkey = period_key_for_timestamp(now_utc, cfg.universe.rebalance_cadence)
+
+    existing = store.get_universe_snapshot(cfg.name, cur_pkey)
+    if existing is not None and not force and not dry_run:
+        console.print(
+            f"[yellow]Universe snapshot for '{cfg.name}' ({cur_pkey}) already exists[/yellow] "
+            f"({len(existing.instruments)} instruments). Use --force to recompute."
+        )
+        snap: UniverseSnapshot = existing
+    else:
+        prev_snap = store.get_latest_universe_snapshot(cfg.name)
+        screener = UniverseScreener(cfg.name, cfg.universe)
+        with console.status("[cyan]Screening Bitfinex USD spot universe (30d median ADV + 180d history)...[/cyan]"):
+            snap = screener.refresh_live(
+                provider=provider,
+                seed_instruments=cfg.instruments,
+                previous_snapshot=prev_snap,
+                now=now_utc,
+            )
+        if not dry_run:
+            store.save_universe_snapshot(snap)
+            console.print(
+                f"[green]Saved universe snapshot[/green] '{cfg.name}' ({snap.period_key}) -> {db_path}"
+            )
+        else:
+            console.print(f"[yellow]DRY-RUN:[/yellow] snapshot '{cfg.name}' ({snap.period_key}) not saved.")
+
+    table = Table(
+        title=f"Bitfinex Investable Universe — {cfg.name} ({snap.period_key}, {len(snap.instruments)} selected)"
+    )
+    table.add_column("Rank", justify="right")
+    table.add_column("Asset", style="bold cyan")
+    table.add_column("Symbol")
+    table.add_column("30d Med ADV", justify="right")
+    table.add_column("Spread", justify="right")
+    table.add_column("History", justify="right")
+    table.add_column("Status")
+    table.add_column("Reason")
+
+    status_styles = {
+        "core": "[bold yellow]CORE[/bold yellow]",
+        "entered": "[bold green]ENTERED[/bold green]",
+        "retained": "[green]RETAINED[/green]",
+        "exited": "[bold red]EXITED[/bold red]",
+        "illiquid": "[dim]ILLIQUID[/dim]",
+        "out_of_rank": "[dim]OUT_OF_RANK[/dim]",
+        "insufficient_history": "[dim]NEW/SHORT[/dim]",
+        "excluded": "[dim]EXCLUDED[/dim]",
+    }
+    shown = [m for m in snap.metrics if m.status != "excluded"][:30]
+    for m in shown:
+        rank_txt = f"#{m.rank}" if m.rank is not None else "-"
+        sp_txt = f"{m.spread_bps:.1f} bps" if m.spread_bps is not None else "n/a"
+        table.add_row(
+            rank_txt,
+            m.instrument_id,
+            m.symbol,
+            f"${m.median_adv_usd:,.0f}",
+            sp_txt,
+            f"{m.history_days:.0f}d",
+            status_styles.get(m.status, m.status),
+            m.reason,
+        )
+    console.print(table)
+    console.print(f"[bold]Active Bench ({len(snap.instruments)}):[/bold] {', '.join(snap.instrument_ids)}")
 
 
 def main() -> None:

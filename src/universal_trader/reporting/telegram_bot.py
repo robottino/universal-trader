@@ -111,9 +111,27 @@ class TelegramBotService:
             last=px,
         )
 
-    def _fetch_quotes_and_portfolio(self) -> tuple[dict[str, Quote], PortfolioState]:
+    def _resolve_active_universe(self) -> tuple[list[Instrument], set[str] | None]:
+        """Resolve dynamic universe instruments (plus recent snapshots for close-only positions) when enabled."""
+        if not self.config.universe.enabled:
+            return list(self.config.instruments), None
+        latest = self.store.get_latest_universe_snapshot(self.config.name)
+        if latest is None or not latest.instruments:
+            return list(self.config.instruments), None
+        merged: dict[str, Instrument] = {inst.id: inst for inst in latest.instruments}
+        for snap in self.store.list_universe_snapshots(self.config.name, limit=12):
+            for inst in snap.instruments:
+                merged.setdefault(inst.id, inst)
+        for inst in self.config.instruments:
+            merged.setdefault(inst.id, inst)
+        return list(merged.values()), latest.instrument_id_set
+
+    def _fetch_quotes_and_portfolio(
+        self, instruments: list[Instrument] | None = None
+    ) -> tuple[dict[str, Quote], PortfolioState]:
         inner = getattr(self.broker, "_inner", self.broker)
-        instruments = list(self.config.instruments)
+        if instruments is None:
+            instruments, _ = self._resolve_active_universe()
 
         if isinstance(inner, LocalPaperBroker):
             quotes = {inst.id: self._quote_from_candles(inst) for inst in instruments}
@@ -155,7 +173,8 @@ class TelegramBotService:
         return "\n".join(lines)
 
     def _cmd_status(self) -> str:
-        quotes, pf = self._fetch_quotes_and_portfolio()
+        instruments, eligible_ids = self._resolve_active_universe()
+        quotes, pf = self._fetch_quotes_and_portfolio(instruments)
         last_run = self.store.get_last_run(self.config.name)
         state_lbl = "🛑 <b>IN PAUSA (HALTED)</b>" if pf.halted else "🟢 <b>ATTIVO</b>"
         mode_lbl = self.config.mode.value.upper()
@@ -185,11 +204,13 @@ class TelegramBotService:
             ]
         )
 
-        for inst in self.config.instruments:
-            q = quotes.get(inst.id)
-            px = q.last if q is not None else 0.0
+        for inst in instruments:
             pos = pf.positions.get(inst.id)
             qty = pos.quantity if pos is not None else 0.0
+            if eligible_ids is not None and inst.id not in eligible_ids and qty <= 0:
+                continue
+            q = quotes.get(inst.id)
+            px = q.last if q is not None else 0.0
             val = qty * px if px > 0 else (pos.market_value if pos is not None else 0.0)
             w = (val / pf.equity) if pf.equity > 0 else 0.0
             dot = "🟢" if qty > 0 and val > 1.0 else "⚪"
@@ -207,10 +228,16 @@ class TelegramBotService:
 
     def _cmd_daily(self) -> str:
         now = datetime.now(UTC)
-        quotes, pf = self._fetch_quotes_and_portfolio()
+        instruments, eligible_ids = self._resolve_active_universe()
+        quotes, pf = self._fetch_quotes_and_portfolio(instruments)
+        shown_insts = [
+            inst
+            for inst in instruments
+            if eligible_ids is None or inst.id in eligible_ids or pf.position_qty(inst.id) > 0
+        ]
         weights = {
             inst.id: (pf.position_value(inst.id) / pf.equity) if pf.equity > 0 else 0.0
-            for inst in self.config.instruments
+            for inst in shown_insts
         }
         outcome = PortfolioStepOutcome(
             config_name=self.config.name,
@@ -224,7 +251,7 @@ class TelegramBotService:
         daily_stats = self.store.get_daily_summary_stats(self.config.name, as_of=now)
         return self.notifier.format_daily_summary_message(
             outcome,
-            list(self.config.instruments),
+            shown_insts,
             daily_stats=daily_stats,
         )
 
@@ -255,26 +282,39 @@ class TelegramBotService:
         return "\n".join(lines)
 
     def _cmd_signals(self) -> str:
-        quotes, pf = self._fetch_quotes_and_portfolio()
+        instruments, eligible_ids = self._resolve_active_universe()
+        quotes, pf = self._fetch_quotes_and_portfolio(instruments)
+        shown_insts = [
+            inst
+            for inst in instruments
+            if eligible_ids is None or inst.id in eligible_ids or pf.position_qty(inst.id) > 0
+        ]
+        run_cfg = self.config.model_copy(update={"instruments": shown_insts})
         candles_by_id = {
             inst.id: self.provider.fetch_ohlcv(
                 instrument=inst,
-                timeframe=self.config.data.timeframe,
-                limit=self.config.data.lookback_bars,
+                timeframe=run_cfg.data.timeframe,
+                limit=run_cfg.data.lookback_bars,
             )
-            for inst in self.config.instruments
+            for inst in shown_insts
         }
-        calendar = MarketCalendar(self.config.instrument.calendar)
-        allocator = PortfolioAllocator(self.config, calendar)
-        decision = allocator.evaluate(candles_by_id=candles_by_id, portfolio=pf, quotes=quotes)
+        calendar = MarketCalendar(run_cfg.instrument.calendar)
+        allocator = PortfolioAllocator(run_cfg, calendar)
+        decision = allocator.evaluate(
+            candles_by_id=candles_by_id,
+            portfolio=pf,
+            quotes=quotes,
+            eligible_ids=eligible_ids,
+            exit_policy=run_cfg.universe.exit_policy,
+        )
 
-        last_ts = min(ensure_utc(df.index[-1]) for df in candles_by_id.values())
+        last_ts = min(ensure_utc(df.index[-1]) for df in candles_by_id.values() if not df.empty)
         lines = [
-            f"📈 <b>Segnali Strategia — {_esc(self.config.name)}</b>",
-            f"Candela: <code>{last_ts.strftime('%Y-%m-%d %H:%M')} UTC</code> ({_esc(self.config.data.timeframe)})",
+            f"📈 <b>Segnali Strategia — {_esc(run_cfg.name)}</b>",
+            f"Candela: <code>{last_ts.strftime('%Y-%m-%d %H:%M')} UTC</code> ({_esc(run_cfg.data.timeframe)})",
             "",
         ]
-        for inst in self.config.instruments:
+        for inst in shown_insts:
             active = decision.active_signals.get(inst.id, False)
             dot = "🟢" if active else "⚪"
             tgt_w = decision.target_weights.get(inst.id, 0.0)

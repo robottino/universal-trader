@@ -42,6 +42,11 @@ from universal_trader.core.models import (
 from universal_trader.core.protocols import Broker, Notifier
 from universal_trader.data.derivatives import DerivativesSignalProvider
 from universal_trader.engine.metrics import compute_performance_metrics
+from universal_trader.engine.universe import (
+    UniverseScreener,
+    UniverseSnapshot,
+    period_key_for_timestamp,
+)
 from universal_trader.risk.manager import RiskManager
 from universal_trader.storage.sqlite_store import SQLiteStateStore
 
@@ -456,6 +461,9 @@ class PortfolioAllocator:
         candles_by_id: dict[str, pd.DataFrame],
         portfolio: PortfolioState,
         quotes: dict[str, Quote],
+        *,
+        eligible_ids: set[str] | None = None,
+        exit_policy: str = "close_only",
     ) -> AllocationDecision:
         """Compute active signals, realized volatilities, target weights, and rebalance flag."""
         pf_cfg = self.config.portfolio
@@ -469,6 +477,7 @@ class PortfolioAllocator:
         lev_mults: dict[str, float] = {}
         reasons: dict[str, str] = {}
         current_weights: dict[str, float] = {}
+        close_only_held: set[str] = set()
 
         equity = portfolio.equity
         for inst in self.config.instruments:
@@ -550,6 +559,17 @@ class PortfolioAllocator:
             px = q_inst.last if has_valid_quote and q_inst is not None else 0.0
             current_weights[inst.id] = (qty * px / equity) if equity > 0 else 0.0
 
+            if eligible_ids is not None and inst.id not in eligible_ids:
+                if exit_policy == "liquidate":
+                    active_signals[inst.id] = False
+                    reasons[inst.id] = f"{reasons[inst.id]} | UNIVERSE_EXIT(LIQUIDATE)"
+                elif current_weights[inst.id] <= pf_cfg.exit_weight_threshold:
+                    active_signals[inst.id] = False
+                    reasons[inst.id] = f"{reasons[inst.id]} | OUT_OF_UNIVERSE"
+                else:
+                    close_only_held.add(inst.id)
+                    reasons[inst.id] = f"{reasons[inst.id]} | UNIVERSE_EXIT(CLOSE_ONLY)"
+
         active_ids = [inst.id for inst in self.config.instruments if active_signals[inst.id]]
         if pf_cfg.top_k_active is not None and len(active_ids) > pf_cfg.top_k_active:
             held_ids = {
@@ -569,26 +589,38 @@ class PortfolioAllocator:
         target_weights: dict[str, float] = {inst.id: 0.0 for inst in self.config.instruments}
 
         if active_ids:
-            if len(self.config.instruments) == 1:
-                target_weights[active_ids[0]] = max_cap
-            elif pf_cfg.allocation_method == "equal_weight":
-                w_eq = min(max_cap, max_total / len(active_ids))
-                for inst_id in active_ids:
-                    target_weights[inst_id] = w_eq
-            else:
-                inv: dict[str, float] = {}
-                for inst_id in active_ids:
-                    rv = realized_vols[inst_id]
-                    if math.isfinite(rv):
-                        w_raw = 1.0 / max(rv, pf_cfg.vol_floor)
-                        if pf_cfg.xsmom_power > 0.0:
-                            w_raw *= xsmom_scores[inst_id] ** pf_cfg.xsmom_power
-                        w_raw *= lev_mults[inst_id]
-                        inv[inst_id] = w_raw
-                inv_sum = sum(inv.values())
-                if inv_sum > 0:
-                    for inst_id, inv_v in inv.items():
-                        target_weights[inst_id] = min(max_cap, max_total * inv_v / inv_sum)
+            # Freeze close-only held positions at their current weight (never buy more) and allocate
+            # the remaining exposure budget cleanly across in-universe active instruments.
+            in_univ_active = [iid for iid in active_ids if iid not in close_only_held]
+            held_close_only_active = [iid for iid in active_ids if iid in close_only_held]
+            close_only_total = 0.0
+            for iid in held_close_only_active:
+                w_co = min(max_cap, max(0.0, current_weights[iid]))
+                target_weights[iid] = w_co
+                close_only_total += w_co
+            rem_total = max(0.0, max_total - close_only_total)
+
+            if in_univ_active and rem_total > 0.0:
+                if len(self.config.instruments) == 1:
+                    target_weights[in_univ_active[0]] = min(max_cap, rem_total)
+                elif pf_cfg.allocation_method == "equal_weight":
+                    w_eq = min(max_cap, rem_total / len(in_univ_active))
+                    for inst_id in in_univ_active:
+                        target_weights[inst_id] = w_eq
+                else:
+                    inv: dict[str, float] = {}
+                    for inst_id in in_univ_active:
+                        rv = realized_vols[inst_id]
+                        if math.isfinite(rv):
+                            w_raw = 1.0 / max(rv, pf_cfg.vol_floor)
+                            if pf_cfg.xsmom_power > 0.0:
+                                w_raw *= xsmom_scores[inst_id] ** pf_cfg.xsmom_power
+                            w_raw *= lev_mults[inst_id]
+                            inv[inst_id] = w_raw
+                    inv_sum = sum(inv.values())
+                    if inv_sum > 0:
+                        for inst_id, inv_v in inv.items():
+                            target_weights[inst_id] = min(max_cap, rem_total * inv_v / inv_sum)
 
             # Enforce total portfolio exposure ceiling defensively
             tot_w = sum(target_weights.values())
@@ -763,6 +795,8 @@ class PortfolioStepRunner:
         force: bool = False,
         persist: bool = True,
         notify: bool = True,
+        eligible_ids: set[str] | None = None,
+        exit_policy: str = "close_only",
     ) -> PortfolioStepOutcome:
         """Run one atomic multi-asset cycle: signals -> Inv-Vol weights -> risk -> SELLs -> BUYs -> audit."""
         # Collect latest valid bar timestamp per active instrument (unlisted/delisted assets never freeze candle_ts)
@@ -822,6 +856,8 @@ class PortfolioStepRunner:
             candles_by_id=candles_by_id,
             portfolio=portfolio_before,
             quotes=quotes,
+            eligible_ids=eligible_ids,
+            exit_policy=exit_policy,
         )
 
         # Evaluate drawdown circuit breaker early
@@ -1079,6 +1115,11 @@ class PortfolioBacktestResult:
     metrics: dict[str, Any]
     asset_bh_rois: dict[str, float]
     yearly_returns: dict[int, float]
+    universe_history: list[UniverseSnapshot] = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        if self.universe_history is None:
+            self.universe_history = []
 
 
 def compute_max_ffill_bars(max_inactive_hours: float, timeframe: str) -> int:
@@ -1240,6 +1281,16 @@ class PortfolioBacktestRunner:
         if progress_callback is not None:
             progress_callback("simulate", 0, total_bars)
 
+        use_dynamic_universe = self.config.universe.enabled
+        screener = (
+            UniverseScreener(self.config.name, self.config.universe)
+            if use_dynamic_universe
+            else None
+        )
+        last_period_key: str | None = None
+        current_eligible_ids: set[str] | None = None
+        universe_history: list[UniverseSnapshot] = []
+
         records: list[dict[str, Any]] = []
         for step_num, idx in enumerate(eval_indices, start=1):
             ts = ensure_utc(common_idx[idx])
@@ -1268,6 +1319,20 @@ class PortfolioBacktestRunner:
                     adj_close=c_val,
                 )
 
+            # Strictly causal point-in-time dynamic universe refresh at each period boundary
+            if screener is not None:
+                pkey = period_key_for_timestamp(ts, self.config.universe.rebalance_cadence)
+                if pkey != last_period_key:
+                    snap = screener.select_point_in_time(
+                        pool_instruments=instruments,
+                        candles_by_id=slices_now,
+                        as_of=ts,
+                        previous_ids=current_eligible_ids,
+                    )
+                    current_eligible_ids = snap.instrument_id_set
+                    last_period_key = pkey
+                    universe_history.append(snap)
+
             # Execute pending next_open orders (SELLs before BUYs) at open[t]
             broker.on_new_bars(bars_now, instruments)
 
@@ -1279,6 +1344,8 @@ class PortfolioBacktestRunner:
                 enforce_idempotency=False,
                 persist=False,
                 notify=False,
+                eligible_ids=current_eligible_ids,
+                exit_policy=self.config.universe.exit_policy,
             )
 
             pf = outcome.portfolio_after or broker.get_multi_portfolio(instruments)
@@ -1290,6 +1357,8 @@ class PortfolioBacktestRunner:
                 "drawdown": pf.drawdown,
                 "w_cash": (pf.cash / pf.equity) if pf.equity > 0 else 1.0,
                 "halted": pf.halted,
+                "universe_size": len(current_eligible_ids) if current_eligible_ids is not None else len(instruments),
+                "active_positions": sum(1 for inst in instruments if pf.position_qty(inst.id) > 0),
             }
             for inst in instruments:
                 bar_i = bars_now.get(inst.id)
@@ -1348,4 +1417,5 @@ class PortfolioBacktestRunner:
             metrics=metrics,
             asset_bh_rois=asset_bh_rois,
             yearly_returns=yearly_returns,
+            universe_history=universe_history,
         )

@@ -1,0 +1,170 @@
+# Portafoglio Dinamico Multi-Asset su Bitfinex — Sweet Spot ("Top-5 Liquidi + Core XAUT, Refresh Semestrale")
+#
+# Validazione Point-in-Time 2023–2026 ($25.000 iniziali, costi conservativi 5bps spread + 10bps slippage):
+#   - Dinamico Sweet Spot (M=5/7, semestrale, K=None): ROI +332,5% | CAGR +45,6% | Sharpe 1,33 | Calmar 1,75 | MaxDD 26,0%
+#   - Statico 5 asset a parità di costi (5/10 bps):    ROI +229,3% | CAGR +35,7% | Sharpe 1,26 | Calmar 1,58 | MaxDD 22,7%
+#   - Statico Top-5 2023-01 senza hindsight (+XAUT):   ROI +220,4% | CAGR +34,8% | Sharpe 1,18 | Calmar 1,49 | MaxDD 23,4%
+#
+# Architettura a 2 livelli (stessa identica pipeline tra Backtest Point-in-Time e Live/Paper):
+#   1. Screener semestrale (UniverseScreener): seleziona i Top M=5 asset più liquidi su Bitfinex
+#      (mediana ADV 30g >= $50k, spread <= 30bps, storico >= 180g, buffer uscita #7 / $25k / 60bps)
+#      + Core fisso (BTC/USD + XAUT/USD sempre in panchina come ancoraggio decorrelato anti-drawdown).
+#   2. Allocator orario (PortfolioAllocator): EMA Trend 12d/36d + Macro EMA 180d + Chandelier Stop
+#      + Inverse-Volatility 14d + XSMOM (gamma=0.25), max_weight_per_asset=50%, senza taglio orario Top-K.
+#
+# Utilizzo:
+#   # 1. Ispeziona la classifica live di Bitfinex (senza scrivere su SQLite):
+#   uv run utrader refresh-universe --config configs/bitfinex_dynamic_universe.yaml --dry-run
+#
+#   # 2. Backtest Point-in-Time (causale a ogni semestre):
+#   uv run utrader backtest --config configs/bitfinex_dynamic_universe.yaml --start 2023-01-01 --end 2026-11-25
+#
+#   # 3. Ciclo di trading (aggiorna automaticamente il paniere al cambio periodo e salva su SQLite):
+#   uv run utrader trade --config configs/bitfinex_dynamic_universe.yaml --dry-run
+
+name: "bitfinex_dynamic_universe"
+mode: paper # dry_run | paper | live
+
+# Strumenti seed (Core + benchmark); lo screener aggiunge dinamicamente gli altri asset liquidi USD da Bitfinex
+instruments:
+  - id: "BTC/USD"
+    asset_class: crypto
+    base: BTC
+    quote_currency: USD
+    calendar: "24/7"
+    fractional: true
+    min_qty: 0.00004
+    qty_step: 0.00001
+    min_notional: 10.0
+    provider_symbols:
+      bitfinex: "tBTCUSD"
+      bitfinex_paper: "tTESTBTC:TESTUSD"
+
+  - id: "XAUT/USD"
+    asset_class: crypto
+    base: XAUT
+    quote_currency: USD
+    calendar: "24/7"
+    fractional: true
+    min_qty: 0.002
+    qty_step: 0.0001
+    min_notional: 10.0
+    provider_symbols:
+      bitfinex: "tXAUT:USD"
+      bitfinex_paper: "tTESTXAUT:TESTUSD"
+
+universe:
+  enabled: true
+  provider: bitfinex
+  quote_currency: USD
+  rebalance_cadence: semi_annual     # weekly | monthly | quarterly | semi_annual | annual
+  top_m_enter: 5                     # entra in panchina solo la fascia ultra-liquida (Top 5 per mediana ADV 30g)
+  top_m_exit: 7                      # esce dalla panchina solo se scende oltre #7 (buffer anti yo-yo)
+  adv_window_days: 30                # finestra 30 giorni per mediana volume giornaliero in USD
+  min_adv_usd_enter: 50000.0         # soglia ingresso calibrata su liquidità reale Bitfinex
+  min_adv_usd_exit: 25000.0          # soglia uscita (isteresi liquidità)
+  max_spread_bps_enter: 30.0         # max spread bid-ask in ingresso (live)
+  max_spread_bps_exit: 60.0          # max spread bid-ask in uscita (live)
+  min_history_days: 180              # anzianità minima coerente con Macro EMA 180g
+  core_ids: ["BTC/USD", "XAUT/USD"]  # XAUT dimezza il MaxDD (da 46% a 24-26%) evitando il circuit breaker nei bear market
+  exit_policy: close_only            # close_only (consigliata) | liquidate
+  backtest_pool_size: 20             # coppie USD pulite più liquide su Bitfinex (evita coppie <$20k/g e rate-limit)
+
+portfolio:
+  allocation_method: inverse_volatility
+  max_weight_per_asset: 0.50         # Ceteris-paribus col portafoglio a 5 asset (evita sottoutilizzo cash con 1-2 asset in trend)
+  max_total_exposure: 0.98           # 2% cuscinetto cash USD
+  vol_lookback_bars: 336             # volatilità realizzata 14 giorni (14 * 24h)
+  vol_min_bars: 24
+  vol_floor: 0.10
+  xsmom_power: 0.25                  # tilt Forza Relativa XSMOM (Ret_14g / Vol)^0.25
+  top_k_active: null                 # nessun taglio duro orario: lo screener limita già il paniere a ~6 asset di fascia alta
+  top_k_rank_hysteresis: 1.30
+  derivatives_overlay:
+    enabled: true
+    excluded_bases: ["XAUT", "PAXG"]
+    funding_ema_bars: 72
+    zscore_window_bars: 1440
+    zscore_min_bars: 240
+    whale_change_bars: 168
+    overheat_funding_z: 1.5
+    overheat_whale_z: -0.5
+    overheat_weight_mult: 0.50
+    overheat_chandelier_mult: 3.5
+    overheat_chandelier_overext_pct: 0.10
+    neg_funding_threshold: -0.00005
+    neg_funding_boost: 1.30
+    max_staleness_hours: 18.0
+    cache_dir: "data_cache/derivatives"
+  rebalance_band: 0.15
+  entry_min_weight: 0.05
+  exit_weight_threshold: 0.01
+  min_trade_notional: 25.0
+  warmup_bars: 2880
+  benchmark_instrument_id: "BTC/USD"
+
+data:
+  provider: bitfinex
+  timeframe: "1h"
+  lookback_bars: 7200
+  price_column: close
+  use_cache: true
+  features:
+    past_only: []
+    known_future: []
+
+forecaster:
+  type: noop
+  params:
+    model_id: "noop/portfolio_dynamic_universe"
+    context_len: 864
+    horizon: 1
+
+strategy:
+  type: ema_trend
+  trend_fast_window: 288
+  trend_slow_window: 864
+  trend_hysteresis_pct: 0.017
+  macro_ema_window: 4320
+  macro_hysteresis_pct: 0.035
+  macro_bear_weight: 0.0
+  chandelier_atr_mult: 6.0
+  chandelier_overext_pct: 0.25
+  chandelier_window_bars: 336
+  chandelier_tr_bars: 24
+  target_weight_bull: 0.98
+  rebalance_band: 0.15
+
+risk:
+  enforce_market_hours: false
+  max_data_age_minutes: 90
+  max_exposure_pct: 0.98
+  max_drawdown_pct: 0.60             # sopra il MaxDD 2021-2023 (56.1%) per non congelare il backtest 6y (in live consigliato 0.45)
+  cash_reserve_pct: 0.005
+  fee_model:
+    pct: 0.0
+    fixed_min: 0.0
+  slippage_bps: 10.0                 # più conservativo per altcoin fuori Top-5
+  spread_bps: 5.0                    # più conservativo per altcoin fuori Top-5
+  enable_fee_guard: false
+
+broker:
+  type: local_paper                  # usa local_paper per simulare in locale tutte le altcoin del paniere dinamico
+  paper: true
+  initial_cash: 25000.0
+  execution_price: next_open
+  api_key: "${BITFINEX_PAPER_API_KEY}"
+  api_secret: "${BITFINEX_PAPER_API_SECRET}"
+
+notifier:
+  type: telegram
+  enabled: true
+  bot_token: "${TELEGRAM_BOT_TOKEN}"
+  chat_id: "${TELEGRAM_CHAT_ID}"
+  notify_on: events
+  daily_summary_hour_utc: 21
+  template_path: "configs/templates/telegram_portfolio.html.j2"
+  daily_template_path: "configs/templates/telegram_daily.html.j2"
+
+storage:
+  db_path: "state/bitfinex_dynamic_universe.db"

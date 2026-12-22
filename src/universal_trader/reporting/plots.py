@@ -269,8 +269,23 @@ def plot_portfolio_backtest_report(
         zorder=5,
         label=f"Portfolio ({roi:+.1%}, {final_eq:,.0f} {quote_ccy})",
     )
-    colors = [_color_for_instrument(inst, i) for i, inst in enumerate(instruments)]
-    for inst, col_hex in zip(instruments, colors, strict=True):
+    # For large dynamic universes (>8 pool instruments), display top 8 by average weight + benchmark
+    if len(instruments) > 8:
+        avg_w: dict[str, float] = {}
+        for inst in instruments:
+            wcol = f"w_{inst.id}"
+            avg_w[inst.id] = float(np.nanmean(plot_df[wcol].to_numpy(dtype=np.float64))) if wcol in plot_df.columns else 0.0
+        top_insts = sorted(
+            instruments,
+            key=lambda i: (0 if i.id == benchmark_id else 1, -avg_w[i.id], i.id),
+        )[:8]
+        other_insts = [i for i in instruments if i.id not in {t.id for t in top_insts}]
+    else:
+        top_insts = list(instruments)
+        other_insts = []
+
+    colors = [_color_for_instrument(inst, i) for i, inst in enumerate(top_insts)]
+    for inst, col_hex in zip(top_insts, colors, strict=True):
         col_name = f"bh_{inst.id}"
         if col_name not in plot_df.columns:
             continue
@@ -278,7 +293,6 @@ def plot_portfolio_backtest_report(
         valid_pos = np.flatnonzero(np.isfinite(series) & (series > 0.0))
         if len(valid_pos) == 0:
             continue
-        first_pos = int(valid_pos[0])
         # Compute exact B&H ROI from full-resolution equity_df so daily resampling never shifts Day-1 anchor
         raw_series = equity_df[col_name].to_numpy(dtype=np.float64)
         raw_valid = raw_series[np.isfinite(raw_series) & (raw_series > 0.0)]
@@ -305,7 +319,11 @@ def plot_portfolio_backtest_report(
             label=f"{inst.base} Buy & Hold ({asset_roi:+.1%}{span_tag})",
         )
 
-    basket_label = " + ".join(inst.base for inst in instruments)
+    basket_label = (
+        f"Dynamic Universe ({len(instruments)} pool)"
+        if len(instruments) > 8
+        else " + ".join(inst.base for inst in instruments)
+    )
     ax1.set_title(
         f"{config_name} ({basket_label})\n"
         f"ROI: {roi:+.1%} | CAGR: {cagr:+.1%} | Sharpe: {sharpe:.2f} | "
@@ -336,19 +354,30 @@ def plot_portfolio_backtest_report(
 
     # Panel 3: Stacked allocation weights
     stack_vals = [
-        (plot_df[f"w_{inst.id}"].to_numpy(dtype=np.float64) * 100.0)
+        (plot_df[f"w_{inst.id}"].fillna(0.0).to_numpy(dtype=np.float64) * 100.0)
         if f"w_{inst.id}" in plot_df.columns
         else np.zeros(len(ts), dtype=np.float64)
-        for inst in instruments
+        for inst in top_insts
     ]
-    stack_labels = [inst.base for inst in instruments]
-    ax3.stackplot(ts, *stack_vals, labels=stack_labels, colors=colors, alpha=0.84)
+    stack_labels = [inst.base for inst in top_insts]
+    stack_colors = list(colors)
+    if other_insts:
+        other_sum = np.zeros(len(ts), dtype=np.float64)
+        for inst in other_insts:
+            wcol = f"w_{inst.id}"
+            if wcol in plot_df.columns:
+                other_sum += plot_df[wcol].fillna(0.0).to_numpy(dtype=np.float64) * 100.0
+        if float(np.max(other_sum)) > 0.1:
+            stack_vals.append(other_sum)
+            stack_labels.append(f"Other ({len(other_insts)})")
+            stack_colors.append("#94a3b8")
+    ax3.stackplot(ts, *stack_vals, labels=stack_labels, colors=stack_colors, alpha=0.84)
     ax3.set_ylim(0, 102)
     ax3.set_ylabel("Allocation (%)", color="#cbd5e1")
     ax3.set_xlabel(f"Date (UTC) — empty space = Cash {quote_ccy}", color="#cbd5e1")
     leg3 = ax3.legend(
         loc="upper left",
-        ncol=len(instruments),
+        ncol=min(len(stack_labels), 5),
         facecolor="#1e293b",
         edgecolor="#334155",
         labelcolor="#e2e8f0",

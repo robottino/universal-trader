@@ -305,6 +305,88 @@ class PortfolioConfig(BaseModel):
         return self
 
 
+class UniverseConfig(BaseModel):
+    """Dynamic investable-universe screener ('tribuna -> panchina') shared by live & point-in-time backtest."""
+
+    enabled: bool = False
+    provider: str = "bitfinex"
+    quote_currency: str = "USD"
+    rebalance_cadence: str = "monthly"  # weekly | monthly | quarterly | semi_annual | annual
+    top_m_enter: int = Field(default=15, ge=1)
+    top_m_exit: int = Field(default=25, ge=1)
+    adv_window_days: int = Field(default=30, ge=3)
+    min_adv_usd_enter: float = Field(default=50_000.0, ge=0.0)
+    min_adv_usd_exit: float = Field(default=25_000.0, ge=0.0)
+    max_spread_bps_enter: float = Field(default=30.0, gt=0.0)
+    max_spread_bps_exit: float = Field(default=60.0, gt=0.0)
+    min_history_days: int = Field(default=180, ge=1)
+    core_ids: list[str] = Field(default_factory=lambda: ["BTC/USD", "XAUT/USD"])
+    excluded_bases: list[str] = Field(
+        default_factory=lambda: [
+            "UST",
+            "USDT",
+            "UDC",
+            "USDC",
+            "DAI",
+            "TUSD",
+            "USDP",
+            "USDD",
+            "EURS",
+            "EUT",
+            "EURT",
+            "PYUSD",
+            "FDUSD",
+            "FRAX",
+            "GUSD",
+            "MIM",
+            "USD",
+            "EUR",
+            "GBP",
+            "JPY",
+            "CHF",
+            "TRY",
+            "CNHT",
+            "MXNT",
+            "XCHF",
+            "WBTC",
+            "STETH",
+            "WETH",
+            "TITAN1",
+            "TITAN2",
+            "TITAN3",
+            "TITAN4",
+        ]
+    )
+    exit_policy: str = "close_only"  # close_only | liquidate
+    backtest_pool_size: int = Field(default=35, ge=5)
+
+    @model_validator(mode="after")
+    def _validate_universe(self) -> UniverseConfig:
+        if self.rebalance_cadence not in {"weekly", "monthly", "quarterly", "semi_annual", "annual"}:
+            raise ValueError(
+                f"Unsupported universe.rebalance_cadence '{self.rebalance_cadence}'. "
+                "Must be one of: weekly, monthly, quarterly, semi_annual, annual"
+            )
+        if self.exit_policy not in {"close_only", "liquidate"}:
+            raise ValueError(
+                f"Unsupported universe.exit_policy '{self.exit_policy}'. "
+                "Must be 'close_only' or 'liquidate'"
+            )
+        if self.top_m_exit < self.top_m_enter:
+            raise ValueError(
+                f"universe.top_m_exit ({self.top_m_exit}) must be >= top_m_enter ({self.top_m_enter})"
+            )
+        if self.min_adv_usd_exit > self.min_adv_usd_enter:
+            raise ValueError(
+                f"universe.min_adv_usd_exit ({self.min_adv_usd_exit}) must be <= min_adv_usd_enter ({self.min_adv_usd_enter})"
+            )
+        if self.max_spread_bps_exit < self.max_spread_bps_enter:
+            raise ValueError(
+                f"universe.max_spread_bps_exit ({self.max_spread_bps_exit}) must be >= max_spread_bps_enter ({self.max_spread_bps_enter})"
+            )
+        return self
+
+
 class AppConfig(BaseModel):
     """Top-level validated configuration for a single-asset or multi-asset Universal Trader pipeline."""
 
@@ -313,6 +395,7 @@ class AppConfig(BaseModel):
     instrument: Instrument
     instruments: list[Instrument] = Field(default_factory=list)
     portfolio: PortfolioConfig = Field(default_factory=PortfolioConfig)
+    universe: UniverseConfig = Field(default_factory=UniverseConfig)
     data: DataConfig = Field(default_factory=DataConfig)
     forecaster: ForecasterConfig = Field(default_factory=ForecasterConfig)
     strategy: StrategyConfig = Field(default_factory=StrategyConfig)
@@ -365,8 +448,8 @@ class AppConfig(BaseModel):
 
     @property
     def is_portfolio(self) -> bool:
-        """True when managing a multi-asset basket (>1 instruments)."""
-        return len(self.instruments) > 1
+        """True when managing a multi-asset basket (>1 instruments) or dynamic universe."""
+        return len(self.instruments) > 1 or self.universe.enabled
 
     @property
     def benchmark_instrument(self) -> Instrument:

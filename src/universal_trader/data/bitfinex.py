@@ -48,10 +48,13 @@ class BitfinexDataProvider:
         pub_url: str = "https://api-pub.bitfinex.com",
         timeout_seconds: float = 20.0,
         max_retries: int = 6,
+        min_request_interval: float = 2.2,
     ) -> None:
         self.pub_url = pub_url.rstrip("/")
         self.timeout_seconds = timeout_seconds
         self.max_retries = max_retries
+        self.min_request_interval = max(0.0, float(min_request_interval))
+        self._last_request_monotonic: float = 0.0
 
     @staticmethod
     def _public_symbol(instrument: Instrument) -> str:
@@ -69,6 +72,11 @@ class BitfinexDataProvider:
         last_error: Exception | None = None
         with httpx.Client(timeout=self.timeout_seconds) as client:
             for attempt in range(self.max_retries):
+                if self.min_request_interval > 0.0 and self._last_request_monotonic > 0.0:
+                    elapsed = time.monotonic() - self._last_request_monotonic
+                    if elapsed < self.min_request_interval:
+                        time.sleep(self.min_request_interval - elapsed)
+                self._last_request_monotonic = time.monotonic()
                 try:
                     resp = client.get(url, params=params)
                     if resp.status_code == 200:
@@ -126,8 +134,6 @@ class BitfinexDataProvider:
         max_pages = 200
         pages = 0
         while cursor_ms <= end_ms and pages < max_pages:
-            if pages > 0:
-                time.sleep(0.4)
             pages += 1
             # sort=1 returns candles ascending by MTS; Bitfinex max limit is 10000
             batch = self._request_candles(
